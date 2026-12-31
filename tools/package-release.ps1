@@ -158,7 +158,8 @@ if (Test-Path $SrcVirage) {
         "THIRD_PARTY_LICENSES.txt",
         "SOURCE.txt",
         "mods\VIrage.ini",
-        "mods\tracks\virage-reference.toml"
+        "mods\tracks\virage-reference.toml",
+        "mods\tracks\portwatch-short.toml"
     )
     foreach ($relVf in $requiredVirageFiles) {
         $fullVf = Join-Path $StageVirage $relVf

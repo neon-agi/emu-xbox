@@ -2,7 +2,7 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
 //! GameSetup.exe — Native zero-dependency pre-launch game & runtime options configurator
-//! for MERLIN v0.0.5 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
+//! for MERLIN v0.0.6 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
 
 #[path = "../tools/hw_detect.rs"]
 mod hw_detect;
@@ -920,16 +920,18 @@ const ID_CB_BENCH_MODE: i32 = 245;
 const ID_CB_BENCH_UPSCALER: i32 = 246;
 
 const CHOICES_BENCH_MODE: &[(&str, &str)] = &[
-    ("--benchmark-portwatch-x", "PortWatch X 4K (Quick 60s)"),
+    ("--benchmark-portwatch-x-short", "PortWatch X 4K (Short)"),
     ("--benchmark-portwatch-x-ref", "PortWatch X 4K (7-Pass)"),
-    ("--benchmark-portwatch-s", "PortWatch S 1080p (Quick 60s)"),
+    ("--benchmark-portwatch-x", "PortWatch X 4K (Quick 60s)"),
+    ("--benchmark-portwatch-s-short", "PortWatch S 1080p (Short)"),
     ("--benchmark-portwatch-s-ref", "PortWatch S 1080p (7-Pass)"),
+    ("--benchmark-portwatch-s", "PortWatch S 1080p (Quick 60s)"),
     ("--benchmark", "My Settings (Quick 60s)"),
     ("--benchmark-reference", "My Settings (7-Pass)"),
 ];
 
 fn is_portwatch_bench_idx(idx: usize) -> bool {
-    idx < 4
+    idx < 6
 }
 
 fn allowed_bench_upscalers(caps: &safeguards::HardwareCaps) -> Vec<(&'static str, &'static str)> {
@@ -2190,7 +2192,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             let hinst = unsafe { GetModuleHandleW(null()) };
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "MERLIN v0.0.5 — Game Setup",
+                    hwnd, hinst, "STATIC", "MERLIN v0.0.6 — Game Setup",
                     SS_NOPREFIX, 0, 16, 10, 848, 24, 0, ui.font_title,
                 );
 
@@ -2749,7 +2751,7 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("MERLIN v0.0.5 — Game Setup");
+        let title = to_wide("MERLIN v0.0.6 — Game Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -2840,7 +2842,7 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("GameSetup.exe v0.0.5 — Pre-Launch Game & Memory Configurator for MERLIN");
+                println!("GameSetup.exe v0.0.6 — Pre-Launch Game & Memory Configurator for MERLIN");
                 println!("Run with no arguments to open the GUI.");
                 println!("CLI flags:");
                 println!("  --probe                  Print detected GPU/CPU tier & recommended preset");

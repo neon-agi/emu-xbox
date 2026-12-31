@@ -2,6 +2,14 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.0.6 — MERLIN] - 2026-12-31
+
+### Added
+- **Bundled VIrage `v1.1.2` Upgrade & Rated Short PortWatch Presets:**
+  - Upgraded the bundled headless **VIrage** package in `runner\virage\` to **`v1.1.2`** (`GPL-3.0-or-later`, aligning PortWatch Series X with console `low` RT shadows `#229`, adding the ~4-minute rated 1-pass `portwatch-short` track `#228`, and giving post-run verification snapshots extra scene-load settling time `#192`).
+  - Added **`PortWatch X 4K (Short)`** and **`PortWatch S 1080p (Short)`** benchmark modes in `GameSetup.exe` and **`--benchmark-portwatch-x-short`** / **`--benchmark-portwatch-s-short`** in `launch.exe` (wired to `VIRAGE_PRESET=portwatch-short-series-x` / `portwatch-short-series-s`, `VIRAGE_ROUTE=tracks/portwatch-short.toml`, `1` prewarm + `1` measured run, and `VIrage-App.exe verify` + `track_sha256` validation).
+  - Updated `tools\package-release.ps1` to validate `mods\tracks\portwatch-short.toml` alongside `virage-reference.toml` when staging `runner\virage\`.
+
 ## [v0.0.5 — MERLIN] - 2026-12-31
 
 ### Added

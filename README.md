@@ -8,7 +8,7 @@
 
 > **Disclaimer:** This repository, its installer, and its releases contain **no third-party application files, code, or copyrighted assets**. You must supply your own legally obtained files. MERLIN is an independent open-source project (`GPL-3.0-or-later`).
 
-**[⬇ Download v0.0.5](https://github.com/neon-agi/merlin/releases)**: standalone installer (**`MERLIN-v0.0.5-Setup.exe`**) or portable ZIP (**`MERLIN-v0.0.5-portable-windows-x64.zip`**).
+**[⬇ Download v0.0.6](https://github.com/neon-agi/merlin/releases)**: standalone installer (**`MERLIN-v0.0.6-Setup.exe`**) or portable ZIP (**`MERLIN-v0.0.6-portable-windows-x64.zip`**).
 
 **Contents:** [Quick start](#quick-start) · [Supported hardware](#supported-hardware) · [Automated benchmarking](#automated-benchmarking) · [Hotkeys & configuration](#hotkeys--configuration) · [Build from source](#build-from-source)
 
@@ -31,12 +31,12 @@
 | **Drivers** | AMD Adrenalin **26.11+**, current NVIDIA Game Ready, or current Intel Arc driver |
 
 **Installer (recommended):**
-1. Download and run **`MERLIN-v0.0.5-Setup.exe`** from [Releases](https://github.com/neon-agi/merlin/releases).
+1. Download and run **`MERLIN-v0.0.6-Setup.exe`** from [Releases](https://github.com/neon-agi/merlin/releases).
 2. It detects your GPU/CPU, links your game folder without copying (`runner\game_dir.txt`), preserves existing saves and warm shader caches on upgrades, and offers the optional NVIDIA 2 GB Shader Heap Profile.
 3. Launch via **`launch.exe`** (or **Save & Launch** in `GameSetup.exe`).
 
 **Portable ZIP:**
-1. Extract **`MERLIN-v0.0.5-portable-windows-x64.zip`** (e.g. `D:\Games\MERLIN\`).
+1. Extract **`MERLIN-v0.0.6-portable-windows-x64.zip`** (e.g. `D:\Games\MERLIN\`).
 2. Run **`GameSetup.exe`**, select your game folder and preset, then start **`launch.exe`**.
 
 > **First launch:** shaders compile once (~10–25 min, progress on screen). Subsequent launches boot in ~8 seconds.
@@ -46,10 +46,10 @@
 
 ```powershell
 # Print detected GPU, CPU topology, DXR/EB status, and recommended preset
-.\MERLIN-v0.0.5-Setup.exe --probe
+.\MERLIN-v0.0.6-Setup.exe --probe
 
 # Unattended install with auto preset and optional NVIDIA 2 GB shader heap profile
-.\MERLIN-v0.0.5-Setup.exe --install-dir "D:\Games\MERLIN" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
+.\MERLIN-v0.0.6-Setup.exe --install-dir "D:\Games\MERLIN" --game-dir "D:\Games\MyApp\game" --preset auto --nv-profile
 ```
 
 Valid `--preset` values: `auto`, `uma-auto`, `6gb`, `8gb`, `8gb-quality`, `12gb`, `16gb`, `4k`, `keep`.
@@ -67,7 +67,7 @@ Valid `--preset` values: `auto`, `uma-auto`, `6gb`, `8gb`, `8gb-quality`, `12gb`
     ├── cache\            # Shader cache, pipeline blobs, dstorage, images, and ngx\ (DLSS data)
     ├── data\             # Saves & in-game settings.ini
     ├── logs\             # Per-run logs, latest play.log, runs.tsv
-    ├── virage\           # Bundled VIrage headless package (v1.1.1+, GPL-3.0-or-later)
+    ├── virage\           # Bundled VIrage headless package (v1.1.2+, GPL-3.0-or-later)
     ├── benchmarks\       # Isolated VIrage benchmark runs, series & report.html
     ├── options.ini       # Runtime & overlay configuration
     ├── controls.ini      # Mouse, keyboard & right-stick bindings
@@ -109,7 +109,7 @@ All **`>= 8 GB` discrete** and **`>= 24 GB` UMA** presets use **lossless Xbox Se
 
 ## Automated benchmarking (Powered by VIrage)
 
-Benchmarking is **Powered by [VIrage](https://github.com/VIrage-bench/VIrage)** (`GPL-3.0-or-later`). Official MERLIN releases bundle the unmodified VIrage headless package (`v1.1.1+`, including `LICENSE`, `THIRD_PARTY_LICENSES.txt`, and `SOURCE.txt`) out of the box in `runner\virage\` (source builds can unpack `virage-v<version>-headless-win-x64.zip` there, and users can overwrite `runner\virage\` anytime VIrage ships a newer release). Launch via the **Benchmark (VIrage)** profile selector in `GameSetup.exe`, **`launch.exe --benchmark-portwatch-x`** / **`--benchmark-portwatch-s`** (or **`-ref`** for 7-pass reference tracks), **`launch.exe --benchmark`** / **`--benchmark-reference`** (isolated custom copy of your active settings), or the in-game **`F9`** menu. Every benchmark run stages an isolated `<run_dir>\data\` copy so your gameplay `settings.ini` and saves are never touched, enables the full `F8` performance HUD, and captures VIrage's post-run verified `1:1` native-resolution `run_01_snap_*.png` snapshots (`VIRAGE_SNAPSHOTS=1`) with zero impact on measured frame times (optional mid-run interval shots can also be enabled via `screenshot_interval` in `options.ini`).
+Benchmarking is **Powered by [VIrage](https://github.com/VIrage-bench/VIrage)** (`GPL-3.0-or-later`). Official MERLIN releases bundle the unmodified VIrage headless package (`v1.1.2+`, including `LICENSE`, `THIRD_PARTY_LICENSES.txt`, and `SOURCE.txt`) out of the box in `runner\virage\` (source builds can unpack `virage-v<version>-headless-win-x64.zip` there, and users can overwrite `runner\virage\` anytime VIrage ships a newer release). Launch via the **Benchmark (VIrage)** profile selector in `GameSetup.exe`, **`launch.exe --benchmark-portwatch-x-short`** / **`--benchmark-portwatch-s-short`** (rated 1-pass short PortWatch runs), **`--benchmark-portwatch-x-ref`** / **`--benchmark-portwatch-s-ref`** (7-pass reference tracks), **`--benchmark-portwatch-x`** / **`--benchmark-portwatch-s`** (quick 60 s runs), **`launch.exe --benchmark`** / **`--benchmark-reference`** (isolated custom copy of your active settings), or the in-game **`F9`** menu. Every benchmark run stages an isolated `<run_dir>\data\` copy so your gameplay `settings.ini` and saves are never touched, enables the full `F8` performance HUD, and captures VIrage's post-run verified `1:1` native-resolution `run_01_snap_*.png` snapshots (`VIRAGE_SNAPSHOTS=1`) with zero impact on measured frame times (optional mid-run interval shots can also be enabled via `screenshot_interval` in `options.ini`).
 
 `merlin.exe` also exposes the standardized benchmark harness contract directly:
 - **Isolated mods:** `MERLIN_MODS_DIR=<dir>` loads `.dll`/`.asi` exclusively from `<dir>` (user mods are skipped).
@@ -183,7 +183,7 @@ rustc @flags installer\main.rs   -o target\installer\MERLIN-Setup.exe
 powershell -ExecutionPolicy Bypass -File .\tools\make-portable.ps1
 
 # 4. Package installer, portable ZIP & SHA-256 checksums
-powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v0.0.5
+powershell -ExecutionPolicy Bypass -File .\tools\package-release.ps1 -Version v0.0.6
 ```
 
 ---

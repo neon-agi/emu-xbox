@@ -138,6 +138,13 @@ enum BenchProfile {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BenchTrack {
+    Quick60s,
+    PortWatchShort,
+    Reference7Pass,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BenchUpscaler {
     Auto,
     Fsr,
@@ -609,7 +616,7 @@ fn run_virage_benchmark(
     game_exe: &Path,
     bench_profile: BenchProfile,
     bench_upscaler: BenchUpscaler,
-    reference_track: bool,
+    bench_track: BenchTrack,
     cli_console: Option<bool>,
     open_report: bool,
 ) -> Result<(i32, String), String> {
@@ -644,17 +651,17 @@ fn run_virage_benchmark(
         show_info(
             "MERLIN — VIrage Benchmark Not Installed",
             &format!(
-                "Powered by VIrage (GPL-3.0-or-later)\nhttps://github.com/VIrage-bench/VIrage\n\nTo run benchmarks from MERLIN, download a VIrage headless release (virage-v1.1.1-headless-win-x64.zip or newer) and extract it into:\n  {}\n\nExpected files:\n  mods\\VIrage.asi (or VIrage.dll), mods\\VIrage.ini, mods\\routes\\, mods\\tracks\\, and VIrage-App.exe.",
+                "Powered by VIrage (GPL-3.0-or-later)\nhttps://github.com/VIrage-bench/VIrage\n\nTo run benchmarks from MERLIN, download a VIrage headless release (virage-v1.1.2-headless-win-x64.zip or newer) and extract it into:\n  {}\n\nExpected files:\n  mods\\VIrage.asi (or VIrage.dll), mods\\VIrage.ini, mods\\routes\\, mods\\tracks\\, and VIrage-App.exe.",
                 virage_dir.display()
             ),
         );
         return Ok((0, String::new()));
     }
     let dll_src = dll_src.unwrap();
-    let track_rel = if reference_track {
-        "tracks/virage-reference.toml"
-    } else {
-        "routes/city_60s.flight"
+    let track_rel = match bench_track {
+        BenchTrack::Reference7Pass => "tracks/virage-reference.toml",
+        BenchTrack::PortWatchShort => "tracks/portwatch-short.toml",
+        BenchTrack::Quick60s => "routes/city_60s.flight",
     };
     let run_dir = runner_dir.join("benchmarks").join(utc_stamp());
     let iso_mods = run_dir.join("mods");
@@ -765,8 +772,8 @@ fn run_virage_benchmark(
     cmd.env("VIRAGE_SNAPSHOTS", "1");
     cmd.env("VIRAGE_ROUTE", track_rel);
     cmd.env("VIRAGE_SERIES_DIR", &series_dir);
-    if reference_track {
-        match bench_profile {
+    match bench_track {
+        BenchTrack::Reference7Pass => match bench_profile {
             BenchProfile::PortWatchSeriesX => {
                 cmd.env("VIRAGE_PRESET", "portwatch-series-x");
                 cmd.env("VIRAGE_RUNS", "1");
@@ -778,16 +785,30 @@ fn run_virage_benchmark(
                 cmd.env("VIRAGE_WARMUP_RUNS", "1");
             }
             BenchProfile::Custom => {}
+        },
+        BenchTrack::PortWatchShort => match bench_profile {
+            BenchProfile::PortWatchSeriesX => {
+                cmd.env("VIRAGE_PRESET", "portwatch-short-series-x");
+                cmd.env("VIRAGE_RUNS", "1");
+                cmd.env("VIRAGE_WARMUP_RUNS", "1");
+            }
+            BenchProfile::PortWatchSeriesS => {
+                cmd.env("VIRAGE_PRESET", "portwatch-short-series-s");
+                cmd.env("VIRAGE_RUNS", "1");
+                cmd.env("VIRAGE_WARMUP_RUNS", "1");
+            }
+            BenchProfile::Custom => {}
+        },
+        BenchTrack::Quick60s => {
+            let up_tag = match bench_upscaler.resolve() {
+                BenchUpscaler::Xess => "xess",
+                BenchUpscaler::Fsr => "fsr",
+                BenchUpscaler::Dlss => "dlss",
+                BenchUpscaler::DittoSr => "dittosr",
+                BenchUpscaler::Native | BenchUpscaler::Auto => "native",
+            };
+            cmd.env("VIRAGE_LABEL", format!("merlin-{up_tag}"));
         }
-    } else {
-        let up_tag = match bench_upscaler.resolve() {
-            BenchUpscaler::Xess => "xess",
-            BenchUpscaler::Fsr => "fsr",
-            BenchUpscaler::Dlss => "dlss",
-            BenchUpscaler::DittoSr => "dittosr",
-            BenchUpscaler::Native | BenchUpscaler::Auto => "native",
-        };
-        cmd.env("VIRAGE_LABEL", format!("merlin-{up_tag}"));
     }
     cmd.env("BENCHMARK_RUN_DIR", &run_dir);
     cmd.env("BENCHMARK_METRICS_DIR", &metrics_dir);
@@ -1164,7 +1185,7 @@ fn run() -> Result<(i32, String), String> {
     let mut cli_profile: Option<bool> = None;
     let mut intro = false;
     let mut cli_benchmark = false;
-    let mut cli_benchmark_ref = false;
+    let mut cli_bench_track = BenchTrack::Quick60s;
     let mut cli_open_report = true;
     let mut cli_bench_profile = BenchProfile::Custom;
     let mut cli_bench_upscaler = BenchUpscaler::Auto;
@@ -1187,29 +1208,42 @@ fn run() -> Result<(i32, String), String> {
             "--intro" | "-intro" | "-i" => intro = true,
             "--benchmark" | "-benchmark" | "-b" => {
                 cli_benchmark = true;
+                cli_bench_track = BenchTrack::Quick60s;
                 cli_bench_profile = BenchProfile::Custom;
             }
             "--benchmark-reference" | "--benchmark-ref" => {
                 cli_benchmark = true;
-                cli_benchmark_ref = true;
+                cli_bench_track = BenchTrack::Reference7Pass;
                 cli_bench_profile = BenchProfile::Custom;
             }
             "--benchmark-portwatch-x" | "--bench-pw-x" => {
                 cli_benchmark = true;
+                cli_bench_track = BenchTrack::Quick60s;
+                cli_bench_profile = BenchProfile::PortWatchSeriesX;
+            }
+            "--benchmark-portwatch-x-short" | "--bench-pw-x-short" => {
+                cli_benchmark = true;
+                cli_bench_track = BenchTrack::PortWatchShort;
                 cli_bench_profile = BenchProfile::PortWatchSeriesX;
             }
             "--benchmark-portwatch-x-ref" | "--bench-pw-x-ref" => {
                 cli_benchmark = true;
-                cli_benchmark_ref = true;
+                cli_bench_track = BenchTrack::Reference7Pass;
                 cli_bench_profile = BenchProfile::PortWatchSeriesX;
             }
             "--benchmark-portwatch-s" | "--bench-pw-s" => {
                 cli_benchmark = true;
+                cli_bench_track = BenchTrack::Quick60s;
+                cli_bench_profile = BenchProfile::PortWatchSeriesS;
+            }
+            "--benchmark-portwatch-s-short" | "--bench-pw-s-short" => {
+                cli_benchmark = true;
+                cli_bench_track = BenchTrack::PortWatchShort;
                 cli_bench_profile = BenchProfile::PortWatchSeriesS;
             }
             "--benchmark-portwatch-s-ref" | "--bench-pw-s-ref" => {
                 cli_benchmark = true;
-                cli_benchmark_ref = true;
+                cli_bench_track = BenchTrack::Reference7Pass;
                 cli_bench_profile = BenchProfile::PortWatchSeriesS;
             }
             "--no-open-report" | "--no-report" => cli_open_report = false,
@@ -1247,7 +1281,7 @@ fn run() -> Result<(i32, String), String> {
             &game_exe,
             cli_bench_profile,
             cli_bench_upscaler,
-            cli_benchmark_ref,
+            cli_bench_track,
             cli_console,
             cli_open_report,
         );
@@ -1404,7 +1438,7 @@ fn run() -> Result<(i32, String), String> {
             &game_exe,
             bp,
             BenchUpscaler::Auto,
-            false,
+            BenchTrack::Quick60s,
             Some(series_s),
             true,
         );
