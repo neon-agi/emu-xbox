@@ -143,6 +143,7 @@ enum BenchUpscaler {
     Fsr,
     Xess,
     Dlss,
+    DittoSr,
     Native,
 }
 
@@ -153,28 +154,15 @@ impl BenchUpscaler {
             "fsr" => Some(Self::Fsr),
             "xess" => Some(Self::Xess),
             "dlss" => Some(Self::Dlss),
+            "dittosr" | "ditto" => Some(Self::DittoSr),
             "native" | "off" | "taau" | "title" => Some(Self::Native),
             _ => None,
         }
     }
 
-    fn resolve(self, user_upscaler: &str, hw: &hw_detect::HardwareReport) -> Self {
+    fn resolve(self) -> Self {
         match self {
-            Self::Auto => match user_upscaler.trim().to_ascii_lowercase().as_str() {
-                "fsr" => Self::Fsr,
-                "xess" => Self::Xess,
-                "dlss" if hw.gpu.vendor.is_nvidia() => Self::Dlss,
-                "off" => Self::Native,
-                _ => {
-                    if hw.gpu.vendor.is_nvidia() {
-                        Self::Dlss
-                    } else if hw.gpu.vendor.is_intel() {
-                        Self::Xess
-                    } else {
-                        Self::Fsr
-                    }
-                }
-            },
+            Self::Auto => Self::Native,
             explicit => explicit,
         }
     }
@@ -186,7 +174,6 @@ fn stage_isolated_benchmark_settings(
     iso_data_dir: &Path,
     profile: BenchProfile,
     upscaler_choice: BenchUpscaler,
-    hw: &hw_detect::HardwareReport,
 ) -> Result<(), String> {
     let user_settings_path = runner_dir.join("data").join("7952987A").join("settings.ini");
     let iso_settings_path = iso_data_dir.join("7952987A").join("settings.ini");
@@ -226,14 +213,12 @@ fn stage_isolated_benchmark_settings(
                     .map_err(|e| format!("Failed to create isolated settings.ini: {e}"))?;
             }
 
-            let user_opts = parse_options(&user_settings_path);
-            let user_up = opt(&user_opts, "upscaler", "default");
-            let resolved_up = upscaler_choice.resolve(user_up, hw);
+            let resolved_up = upscaler_choice.resolve();
 
-            let (res, rt_shadows) = if profile == BenchProfile::PortWatchSeriesX {
-                ("3840x2160", "ultra")
+            let res = if profile == BenchProfile::PortWatchSeriesX {
+                "3840x2160"
             } else {
-                ("1920x1080", "low")
+                "1920x1080"
             };
 
             upsert_ini_key(&iso_settings_path, "resolution", res);
@@ -246,8 +231,8 @@ fn stage_isolated_benchmark_settings(
             upsert_ini_key(&iso_settings_path, "scaling_mode", "2/3");
             upsert_ini_key(&iso_settings_path, "taa", "default");
             upsert_ini_key(&iso_settings_path, "global_illumination_quality", "medium");
-            upsert_ini_key(&iso_settings_path, "rt_directional_shadows", rt_shadows);
-            upsert_ini_key(&iso_settings_path, "rt_local_shadows", rt_shadows);
+            upsert_ini_key(&iso_settings_path, "rt_directional_shadows", "low");
+            upsert_ini_key(&iso_settings_path, "rt_local_shadows", "low");
             upsert_ini_key(&iso_settings_path, "rt_dynamic_shadows", "on");
 
             match resolved_up {
@@ -263,6 +248,10 @@ fn stage_isolated_benchmark_settings(
                 }
                 BenchUpscaler::Dlss => {
                     upsert_ini_key(&iso_settings_path, "upscaler", "dlss");
+                    upsert_ini_key(&iso_settings_path, "upscaler_mode", "quality");
+                }
+                BenchUpscaler::DittoSr => {
+                    upsert_ini_key(&iso_settings_path, "upscaler", "dittosr");
                     upsert_ini_key(&iso_settings_path, "upscaler_mode", "quality");
                 }
                 BenchUpscaler::Native | BenchUpscaler::Auto => {
@@ -286,6 +275,7 @@ const SW_SHOWNORMAL: i32 = 1;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -369,6 +359,24 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn collect_pass_dirs(series_dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(rd) = fs::read_dir(series_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("pass_"))
+        })
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 fn extract_json_str(text: &str, key: &str) -> Option<String> {
@@ -603,6 +611,7 @@ fn run_virage_benchmark(
     bench_upscaler: BenchUpscaler,
     reference_track: bool,
     cli_console: Option<bool>,
+    open_report: bool,
 ) -> Result<(i32, String), String> {
     let base_virage_dir = runner_dir.join("virage");
     let virage_dir = if base_virage_dir.join("VIrage-App.exe").is_file() {
@@ -635,7 +644,7 @@ fn run_virage_benchmark(
         show_info(
             "MERLIN — VIrage Benchmark Not Installed",
             &format!(
-                "Powered by VIrage (GPL-3.0-or-later)\nhttps://github.com/VIrage-bench/VIrage\n\nTo run benchmarks from MERLIN, download a VIrage headless release (virage-v1.0.1-headless-win-x64.zip or newer) and extract it into:\n  {}\n\nExpected files:\n  mods\\VIrage.asi (or VIrage.dll), mods\\VIrage.ini, mods\\routes\\, mods\\tracks\\, and VIrage-App.exe.",
+                "Powered by VIrage (GPL-3.0-or-later)\nhttps://github.com/VIrage-bench/VIrage\n\nTo run benchmarks from MERLIN, download a VIrage headless release (virage-v1.1.1-headless-win-x64.zip or newer) and extract it into:\n  {}\n\nExpected files:\n  mods\\VIrage.asi (or VIrage.dll), mods\\VIrage.ini, mods\\routes\\, mods\\tracks\\, and VIrage-App.exe.",
                 virage_dir.display()
             ),
         );
@@ -682,7 +691,6 @@ fn run_virage_benchmark(
         &iso_data_dir,
         bench_profile,
         bench_upscaler,
-        &hw,
     )?;
     let caps = caps_from_hw(&hw);
     let opts = parse_options(&runner_dir.join("options.ini"));
@@ -744,8 +752,14 @@ fn run_virage_benchmark(
         cmd.env_remove("MERLIN_TEXTURE_FILTERING");
         cmd.env_remove("MERLIN_RAM_BUDGET_MB");
         cmd.env_remove("MERLIN_FRAME_RATE");
+        cmd.env_remove("MERLIN_KEPT_MIPS_MB");
+        if caps.is_uma {
+            cmd.env("MERLIN_UMA_MODE", "1");
+        } else {
+            cmd.env_remove("MERLIN_UMA_MODE");
+        }
     }
-    // VIrage v1.0.1 launcher contract env vars (+ post-run verified snapshots & MERLIN full-HUD interval shots).
+    // VIrage v1.1.1 launcher contract env vars (+ post-run verified snapshots).
     cmd.env("VIRAGE_AUTO", "1");
     cmd.env("VIRAGE_EXIT", "1");
     cmd.env("VIRAGE_SNAPSHOTS", "1");
@@ -755,21 +769,36 @@ fn run_virage_benchmark(
         match bench_profile {
             BenchProfile::PortWatchSeriesX => {
                 cmd.env("VIRAGE_PRESET", "portwatch-series-x");
+                cmd.env("VIRAGE_RUNS", "1");
+                cmd.env("VIRAGE_WARMUP_RUNS", "1");
             }
             BenchProfile::PortWatchSeriesS => {
                 cmd.env("VIRAGE_PRESET", "portwatch-series-s");
+                cmd.env("VIRAGE_RUNS", "1");
+                cmd.env("VIRAGE_WARMUP_RUNS", "1");
             }
             BenchProfile::Custom => {}
         }
+    } else {
+        let up_tag = match bench_upscaler.resolve() {
+            BenchUpscaler::Xess => "xess",
+            BenchUpscaler::Fsr => "fsr",
+            BenchUpscaler::Dlss => "dlss",
+            BenchUpscaler::DittoSr => "dittosr",
+            BenchUpscaler::Native | BenchUpscaler::Auto => "native",
+        };
+        cmd.env("VIRAGE_LABEL", format!("merlin-{up_tag}"));
     }
     cmd.env("BENCHMARK_RUN_DIR", &run_dir);
     cmd.env("BENCHMARK_METRICS_DIR", &metrics_dir);
     cmd.env("BENCHMARK_PORT_MANIFEST", series_dir.join("port.json"));
     cmd.env("MERLIN_PERF_OVERLAY", "full");
     cmd.env("MERLIN_SCREENSHOT_DIR", &shots_dir);
+    // VIrage already captures post-run full-resolution verification PNGs (`VIRAGE_SNAPSHOTS=1`)
+    // outside the measured window; keep mid-run interval readbacks off unless explicitly requested
+    // in `options.ini` (`screenshot_interval = <seconds>`) so 4K readbacks never add hitches.
     let bench_shot_iv = match opt(&opts, "screenshot_interval", "default") {
-        "off" | "0" | "none" => "off",
-        "default" | "" => "10",
+        "off" | "0" | "none" | "default" | "" => "off",
         custom => custom,
     };
     if bench_shot_iv != "off" {
@@ -796,6 +825,8 @@ fn run_virage_benchmark(
         cmd.arg("--card-budget").arg(cb.to_string());
     }
 
+    // SAFETY: grants child merlin.exe permission to bring its window to the foreground.
+    unsafe { let _ = AllowSetForegroundWindow(u32::MAX); }
     let status = cmd
         .status()
         .map_err(|e| format!("Failed to start {}: {e}", merlin_exe.display()))?;
@@ -823,45 +854,103 @@ fn run_virage_benchmark(
     }
 
     // Verify run documents and track_sha256 before presenting report.html.
+    // Multi-pass tracks write one subfolder per pass (`series\pass_01_*..pass_07_*`).
+    let pass_dirs = collect_pass_dirs(&series_dir);
+    let verify_targets: Vec<std::path::PathBuf> = if pass_dirs.is_empty() {
+        vec![series_dir.clone()]
+    } else {
+        pass_dirs.clone()
+    };
     if failures.is_empty() {
-        let verify_ok = Command::new(&app_exe)
-            .arg("verify")
-            .arg(&series_dir)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !verify_ok {
-            failures.push("VIrage-App verify rejected one or more run documents.".to_owned());
-        } else if let Ok(out) = Command::new(&app_exe)
-            .arg("resolve-track")
-            .arg(iso_mods.join(track_rel.replace('/', "\\")))
-            .arg("--json")
-            .output()
-            && out.status.success()
-            && let Some(expected_sha) = extract_json_str(&String::from_utf8_lossy(&out.stdout), "track_sha256")
-            && let Ok(rd) = fs::read_dir(&series_dir)
-        {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if name.starts_with("run_")
-                    && name.ends_with(".json")
-                    && let Ok(doc) = fs::read_to_string(&p)
-                    && !doc.contains(&expected_sha)
-                {
-                    failures.push(format!("track_sha256 mismatch in {name} (expected {expected_sha})."));
+        let expected_sha = track_rel
+            .ends_with(".toml")
+            .then(|| {
+                Command::new(&app_exe)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .arg("resolve-track")
+                    .arg(iso_mods.join(track_rel.replace('/', "\\")))
+                    .arg("--json")
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .and_then(|out| {
+                        extract_json_str(&String::from_utf8_lossy(&out.stdout), "track_sha256")
+                    })
+            })
+            .flatten();
+
+        for target_dir in &verify_targets {
+            let label = target_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("series");
+            let verify_ok = Command::new(&app_exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .arg("verify")
+                .arg(target_dir)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !verify_ok {
+                failures.push(format!("VIrage-App verify rejected run documents in {label}."));
+                continue;
+            }
+            if let Some(ref sha) = expected_sha
+                && let Ok(rd) = fs::read_dir(target_dir)
+            {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.starts_with("run_")
+                        && name.ends_with(".json")
+                        && let Ok(doc) = fs::read_to_string(&p)
+                        && !doc.contains(sha)
+                    {
+                        failures.push(format!(
+                            "track_sha256 mismatch in {label}/{name} (expected {sha})."
+                        ));
+                    }
                 }
             }
         }
     }
 
-    let report = series_dir.join("report.html");
+    let report = if !pass_dirs.is_empty() {
+        // Build combined multi-pass report outside series_dir so series_dir stays untouched.
+        let combined = run_dir.join("report.html");
+        if failures.is_empty() && !combined.is_file() {
+            let _ = Command::new(&app_exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .arg("report")
+                .args(&pass_dirs)
+                .arg("--out")
+                .arg(&combined)
+                .output();
+        }
+        if combined.is_file() {
+            combined
+        } else {
+            pass_dirs[0].join("report.html")
+        }
+    } else {
+        series_dir.join("report.html")
+    };
+    let _ = fs::write(
+        run_dir.join("launcher-result.txt"),
+        format!(
+            "exit_code={code}\r\nreport={}\r\nfailures={}\r\n",
+            report.display(),
+            if failures.is_empty() { "none".to_owned() } else { failures.join(" | ") }
+        ),
+    );
     if failures.is_empty() && report.is_file() {
-        open_file_shell(&report);
+        if open_report {
+            open_file_shell(&report);
+        }
         Ok((0, String::new()))
     } else if failures.is_empty() {
         Err(format!("VIrage finished with exit 0, but report.html was not found in {}", series_dir.display()))
     } else {
-        if code == 21 && report.is_file() {
+        if code == 21 && report.is_file() && open_report {
             open_file_shell(&report);
         }
         Err(format!(
@@ -1076,6 +1165,7 @@ fn run() -> Result<(i32, String), String> {
     let mut intro = false;
     let mut cli_benchmark = false;
     let mut cli_benchmark_ref = false;
+    let mut cli_open_report = true;
     let mut cli_bench_profile = BenchProfile::Custom;
     let mut cli_bench_upscaler = BenchUpscaler::Auto;
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -1122,6 +1212,7 @@ fn run() -> Result<(i32, String), String> {
                 cli_benchmark_ref = true;
                 cli_bench_profile = BenchProfile::PortWatchSeriesS;
             }
+            "--no-open-report" | "--no-report" => cli_open_report = false,
             "--bench-upscaler" => {
                 if let Some(next) = raw_args.get(i + 1)
                     && let Some(u) = BenchUpscaler::from_arg(next)
@@ -1158,6 +1249,7 @@ fn run() -> Result<(i32, String), String> {
             cli_bench_upscaler,
             cli_benchmark_ref,
             cli_console,
+            cli_open_report,
         );
     }
 
@@ -1314,6 +1406,7 @@ fn run() -> Result<(i32, String), String> {
             BenchUpscaler::Auto,
             false,
             Some(series_s),
+            true,
         );
     }
 
@@ -1354,7 +1447,6 @@ mod bench_isolation_tests {
         let original_user = "[picture]\r\nresolution = 1664x936\r\nupscaler = xess\r\nframe_generation = 2x\r\n";
         fs::write(&user_set, original_user).unwrap();
 
-        let hw = hw_detect::detect_hardware();
         let iso_x = tmp.join("run_x").join("data");
         stage_isolated_benchmark_settings(
             &tmp,
@@ -1362,17 +1454,16 @@ mod bench_isolation_tests {
             &iso_x,
             BenchProfile::PortWatchSeriesX,
             BenchUpscaler::Auto,
-            &hw,
         )
         .unwrap();
         let x_opts = parse_options(&iso_x.join("7952987A").join("settings.ini"));
         assert_eq!(opt(&x_opts, "resolution", ""), "3840x2160");
-        assert_eq!(opt(&x_opts, "upscaler", ""), "xess");
-        assert_eq!(opt(&x_opts, "upscaler_mode", ""), "quality");
+        assert_eq!(opt(&x_opts, "upscaler", ""), "off");
+        assert_eq!(opt(&x_opts, "scaling_mode", ""), "2/3");
         assert_eq!(opt(&x_opts, "frame_generation", ""), "off");
         assert_eq!(opt(&x_opts, "motion_blur", ""), "off");
-        assert_eq!(opt(&x_opts, "rt_directional_shadows", ""), "ultra");
-        assert_eq!(opt(&x_opts, "rt_local_shadows", ""), "ultra");
+        assert_eq!(opt(&x_opts, "rt_directional_shadows", ""), "low");
+        assert_eq!(opt(&x_opts, "rt_local_shadows", ""), "low");
 
         let iso_s = tmp.join("run_s").join("data");
         stage_isolated_benchmark_settings(
@@ -1380,8 +1471,7 @@ mod bench_isolation_tests {
             &runner_dir,
             &iso_s,
             BenchProfile::PortWatchSeriesS,
-            BenchUpscaler::Native,
-            &hw,
+            BenchUpscaler::Auto,
         )
         .unwrap();
         let s_opts = parse_options(&iso_s.join("7952987A").join("settings.ini"));
@@ -1393,6 +1483,22 @@ mod bench_isolation_tests {
 
         // User's gameplay settings.ini is 100% untouched.
         assert_eq!(fs::read_to_string(&user_set).unwrap(), original_user);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_pass_dirs_sorts_multipass_subfolders_and_ignores_other_entries() {
+        let tmp = std::env::temp_dir().join(format!("merlin_pass_dirs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("pass_02_scene")).unwrap();
+        fs::create_dir_all(tmp.join("pass_01_scene")).unwrap();
+        fs::create_dir_all(tmp.join("metrics")).unwrap();
+        fs::write(tmp.join("port.json"), "{}").unwrap();
+
+        let dirs = collect_pass_dirs(&tmp);
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0].file_name().unwrap().to_str().unwrap(), "pass_01_scene");
+        assert_eq!(dirs[1].file_name().unwrap().to_str().unwrap(), "pass_02_scene");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -18376,9 +18376,18 @@ fn switch_borderless(hwnd: HWND) {
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        }
+        const PER_MONITOR: isize = -4;
+        let was_dpi = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let ok_mon = GetWindowPlacement(hwnd, &mut placement).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool();
+        if !ok_mon {
+            if was_dpi != 0 {
+                SetThreadDpiAwarenessContext(was_dpi);
+            }
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
         }
@@ -18419,6 +18428,11 @@ fn switch_borderless(hwnd: HWND) {
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
+        if was_dpi != 0 {
+            SetThreadDpiAwarenessContext(was_dpi);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement, topmost: avoid_direct_flip });
         BORDERLESS_NOW.store(true, Ordering::Relaxed);
@@ -18434,54 +18448,69 @@ fn switch_borderless(hwnd: HWND) {
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("xbox");
-    // SAFETY: registers our class once and creates a window of it.
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    const PER_MONITOR: isize = -4;
+    // SAFETY: registers our class once and creates a physical-pixel Per-Monitor V2 DPI-aware window.
     unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let load_app_icon = |cx_idx: SYSTEM_METRICS_INDEX, cy_idx: SYSTEM_METRICS_INDEX| -> HICON {
-            LoadImageW(
+        let was_dpi = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let result = (|| -> windows::core::Result<HWND> {
+            let instance = GetModuleHandleW(None)?;
+            let load_app_icon = |cx_idx: SYSTEM_METRICS_INDEX, cy_idx: SYSTEM_METRICS_INDEX| -> HICON {
+                LoadImageW(
+                    Some(instance.into()),
+                    PCWSTR(1usize as *const u16),
+                    IMAGE_ICON,
+                    GetSystemMetrics(cx_idx),
+                    GetSystemMetrics(cy_idx),
+                    LR_SHARED,
+                )
+                .map(|h| HICON(h.0))
+                .unwrap_or_default()
+            };
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance.into(),
+                hIcon: load_app_icon(SM_CXICON, SM_CYICON),
+                hIconSm: load_app_icon(SM_CXSMICON, SM_CYSMICON),
+                lpszClassName: CLASS,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            RegisterClassExW(&class);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+            let title_w: Vec<u16> = crate::window_title().encode_utf16().chain(std::iter::once(0)).collect();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CLASS,
+                PCWSTR(title_w.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                None,
+                None,
                 Some(instance.into()),
-                PCWSTR(1usize as *const u16),
-                IMAGE_ICON,
-                GetSystemMetrics(cx_idx),
-                GetSystemMetrics(cy_idx),
-                LR_SHARED,
-            )
-            .map(|h| HICON(h.0))
-            .unwrap_or_default()
-        };
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            hIcon: load_app_icon(SM_CXICON, SM_CYICON),
-            hIconSm: load_app_icon(SM_CXSMICON, SM_CYSMICON),
-            lpszClassName: CLASS,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            ..Default::default()
-        };
-        RegisterClassExW(&class);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        let title_w: Vec<u16> = crate::window_title().encode_utf16().chain(std::iter::once(0)).collect();
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS,
-            PCWSTR(title_w.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )
+                None,
+            )?;
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            Ok(hwnd)
+        })();
+        if was_dpi != 0 {
+            SetThreadDpiAwarenessContext(was_dpi);
+        }
+        result
     }
 }
 

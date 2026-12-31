@@ -2,6 +2,25 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.0.5 — MERLIN] - 2026-12-31
+
+### Added
+- **Bundled VIrage `v1.1.1` Upgrade & GPU-Filtered PortWatch Upscaler Selector:**
+  - Upgraded the bundled headless **VIrage** package in `runner\virage\` to **`v1.1.1`** (`GPL-3.0-or-later`, including the `#222` per-frame timer check CPU optimization and the `v1.1.0` `VIrage-App.exe` 20-build comparison workspace, interactive HTML graphs, and sanitized `export-zip` tooling).
+  - Added a GPU-filtered benchmark upscaler selector (`Native`, `DLSS` on NVIDIA RTX, `FSR`, `XeSS`, `DittoSR`) beside the PortWatch / Custom preset selector in `GameSetup.exe` and `--bench-upscaler=<native|dlss|fsr|xess|dittosr>` in `launch.exe`, defaulting PortWatch runs to the title's built-in native upscaler and retail `low` RT shadow defaults.
+  - Added multi-pass `pass_*` verification and combined `<run_dir>\report.html` generation outside `series\` in `launch.exe`, plus `--no-open-report` for unattended CLI runs.
+
+### Fixed
+- **UMA `L1` & Split OS-RAM Budget Management (`crates/merlin-gpu/src/cardmem.rs`):**
+  - Added an invariant real-time OS-RAM budget clamp (`clamp_uma_budget_by_os_ram`) so `kept_mips` cache and empty spare D3D12 heaps trim smoothly whenever UMA allocations spill into OS RAM, preserving `>= 2.5–2.75 GiB` free OS RAM and `>= 10.5 GiB` active 4K pool headroom without WDDM `CreateHeap` page-reclaim stalls.
+  - Reserved `1,792 MiB` inside `12..=24 GiB` BIOS UMA carveouts for Windows 11 4K DWM/desktop framebuffers so `MERLIN + DWM` stays inside physical `L1`, and widened `maybe_release_low_os_ram_spares` to all UMA and `<= 24 GiB` OS-RAM partitions.
+- **Process-Wide `PER_MONITOR_AWARE_V2` High-DPI, Foreground Focus & Virtual-Address Layout:**
+  - Enabled `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` at `merlin.exe` startup and on window/borderless transitions so 200%–300% DPI 4K displays create true `1:1` physical-pixel borderless windows and post-run verification PNGs.
+  - Added `AllowSetForegroundWindow` + `BringWindowToTop` / `SetForegroundWindow` across `GameSetup.exe`, `launch.exe`, and `merlin.exe` so benchmark launches claim foreground focus automatically, and disabled redundant mid-run 10-second interval readbacks by default during VIrage benchmarks.
+  - Linked `merlin.exe` with `/HIGHENTROPYVA:NO` to reduce host DLL ASLR scatter in the low virtual address range.
+- **Performance Overlay (`F8`) Stability & Partition Readouts (`crates/merlin-gpu/src/overlay`):**
+  - Widened panel width to `38` columns with a guaranteed 2-space gap so long GPU names never clip at `100%` utilization and `>= 10 GB` VRAM, replaced per-tick pool-size sorting with a canonical sticky display order so memory rows never jump, displayed the real OS-visible RAM partition (`OS RAM (24 GB)` / `OS RAM (16 GB)` on split UMA carveouts), and capped 4K HUD scale to `1.625x`.
+
 ## [v0.0.4 — MERLIN] - 2026-12-30
 
 ### Added

@@ -194,7 +194,38 @@ enum Console {
     SeriesS,
 }
 
+#[cfg(windows)]
+fn enable_per_monitor_dpi_v2() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *const core::ffi::c_void;
+    }
+    // SAFETY: standard user32 DPI-awareness exports invoked before any window is created.
+    unsafe {
+        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            return;
+        }
+        let p_ctx = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
+        if !p_ctx.is_null() {
+            let set_ctx: unsafe extern "system" fn(isize) -> i32 = core::mem::transmute(p_ctx);
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4), fallback PER_MONITOR_AWARE (-3).
+            if set_ctx(-4) != 0 || set_ctx(-3) != 0 {
+                return;
+            }
+        }
+        let p_dpi = GetProcAddress(user32, c"SetProcessDPIAware".as_ptr().cast());
+        if !p_dpi.is_null() {
+            let set_aware: unsafe extern "system" fn() -> i32 = core::mem::transmute(p_dpi);
+            let _ = set_aware();
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    enable_per_monitor_dpi_v2();
     merlin_core::logging::init();
     merlin_tracy::thread_name("merlin-main");
     merlin_tracy::wait_for_profiler();

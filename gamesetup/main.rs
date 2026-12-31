@@ -2,7 +2,7 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
 //! GameSetup.exe — Native zero-dependency pre-launch game & runtime options configurator
-//! for MERLIN v0.0.4 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
+//! for MERLIN v0.0.5 (supports NVIDIA, AMD, Intel & Strix Halo Direct-UMA GPUs).
 
 #[path = "../tools/hw_detect.rs"]
 mod hw_detect;
@@ -250,6 +250,7 @@ unsafe extern "system" {
     fn DrawTextW(hdc: *mut c_void, lpch_text: *const u16, cch_text: i32, lprc: *mut Rect, format: u32) -> i32;
     fn DrawFocusRect(hdc: *mut c_void, lprc: *const Rect) -> i32;
     fn GetSysColor(n_index: i32) -> u32;
+    fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -916,15 +917,35 @@ const ID_BTN_CLOSE: i32 = 242;
 const ID_BTN_CANCEL: i32 = 243;
 const ID_BTN_BENCHMARK: i32 = 244;
 const ID_CB_BENCH_MODE: i32 = 245;
+const ID_CB_BENCH_UPSCALER: i32 = 246;
 
 const CHOICES_BENCH_MODE: &[(&str, &str)] = &[
     ("--benchmark-portwatch-x", "PortWatch X 4K (Quick 60s)"),
+    ("--benchmark-portwatch-x-ref", "PortWatch X 4K (7-Pass)"),
     ("--benchmark-portwatch-s", "PortWatch S 1080p (Quick 60s)"),
-    ("--benchmark-portwatch-x-ref", "PortWatch X 4K (7-Pass Track)"),
-    ("--benchmark-portwatch-s-ref", "PortWatch S 1080p (7-Pass Track)"),
-    ("--benchmark", "My Settings — Custom (Quick 60s)"),
-    ("--benchmark-reference", "My Settings — Custom (7-Pass Track)"),
+    ("--benchmark-portwatch-s-ref", "PortWatch S 1080p (7-Pass)"),
+    ("--benchmark", "My Settings (Quick 60s)"),
+    ("--benchmark-reference", "My Settings (7-Pass)"),
 ];
+
+fn is_portwatch_bench_idx(idx: usize) -> bool {
+    idx < 4
+}
+
+fn allowed_bench_upscalers(caps: &safeguards::HardwareCaps) -> Vec<(&'static str, &'static str)> {
+    let allowed = safeguards::allowed_upscalers(caps);
+    let mut out = vec![("native", "Native")];
+    for &up in allowed {
+        match up {
+            "dlss" => out.push(("dlss", "DLSS")),
+            "fsr" => out.push(("fsr", "FSR")),
+            "xess" => out.push(("xess", "XeSS")),
+            "dittosr" => out.push(("dittosr", "DittoSR")),
+            _ => {}
+        }
+    }
+    out
+}
 
 fn dirty_bit(id: i32) -> Option<u32> {
     match id {
@@ -1952,12 +1973,23 @@ fn render_ui_from_state(hwnd: Hwnd, ui: &UiState) {
     set_control_text(hwnd, ID_LBL_STATUS, &status_text);
 
     let is_dirty = dirty_mask != 0;
+    let bench_mode_idx = unsafe {
+        let cb = GetDlgItem(hwnd, ID_CB_BENCH_MODE);
+        if cb.is_null() {
+            0usize
+        } else {
+            let s = SendMessageW(cb, CB_GETCURSEL, 0, 0);
+            if s >= 0 { s as usize } else { 0usize }
+        }
+    };
     set_visible(hwnd, ID_BTN_APPLY, is_dirty);
     set_visible(hwnd, ID_BTN_CANCEL, is_dirty);
     set_visible(hwnd, ID_CB_BENCH_MODE, !is_dirty);
+    set_visible(hwnd, ID_CB_BENCH_UPSCALER, !is_dirty);
     set_visible(hwnd, ID_BTN_BENCHMARK, !is_dirty);
     set_enabled(hwnd, ID_BTN_LAUNCH, !is_dirty);
     set_enabled(hwnd, ID_CB_BENCH_MODE, !is_dirty);
+    set_enabled(hwnd, ID_CB_BENCH_UPSCALER, !is_dirty && is_portwatch_bench_idx(bench_mode_idx));
     set_enabled(hwnd, ID_BTN_BENCHMARK, !is_dirty);
 
     // Repaint tracked controls whenever dirty bits changed or on any state refresh.
@@ -2158,7 +2190,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
             let hinst = unsafe { GetModuleHandleW(null()) };
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "MERLIN v0.0.4 — Game Setup",
+                    hwnd, hinst, "STATIC", "MERLIN v0.0.5 — Game Setup",
                     SS_NOPREFIX, 0, 16, 10, 848, 24, 0, ui.font_title,
                 );
 
@@ -2235,38 +2267,54 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                     SS_NOPREFIX, 0, 16, 548, 850, 18, ID_LBL_STATUS, ui.font_regular,
                 );
 
-                // Bottom bar left: Safeguards + isolated VIrage Benchmark preset selector & button
+                // Bottom bar left: Safeguards + isolated VIrage Benchmark preset & GPU-filtered upscaler selectors
                 make_child(
                     hwnd, hinst, "BUTTON", "Safeguards (VRAM/RAM)",
                     WS_TABSTOP | BS_AUTOCHECKBOX, 0,
-                    16, 579, 204, 24, ID_CHK_SAFEGUARDS, ui.font_regular,
+                    16, 579, 168, 24, ID_CHK_SAFEGUARDS, ui.font_regular,
                 );
                 let h_bench_cb = make_ownerdraw_combo(
-                    hwnd, hinst, 224, 574, 256, ID_CB_BENCH_MODE, ui.font_regular,
+                    hwnd, hinst, 188, 574, 198, ID_CB_BENCH_MODE, ui.font_regular,
                 );
                 if !h_bench_cb.is_null() {
                     for (_, label) in CHOICES_BENCH_MODE {
                         let w = to_wide(label);
                         SendMessageW(h_bench_cb, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
                     }
-                    let default_idx: usize = if ui.hw.prefer_series_s() { 1 } else { 0 };
+                    let default_idx: usize = if ui.hw.prefer_series_s() { 2 } else { 0 };
                     SendMessageW(h_bench_cb, CB_SETCURSEL, default_idx, 0);
+                }
+                let h_bench_up_cb = make_ownerdraw_combo(
+                    hwnd, hinst, 392, 574, 104, ID_CB_BENCH_UPSCALER, ui.font_regular,
+                );
+                if !h_bench_up_cb.is_null() {
+                    let bench_caps = caps_from_hw(&ui.hw);
+                    for (_, label) in allowed_bench_upscalers(&bench_caps) {
+                        let w = to_wide(label);
+                        SendMessageW(h_bench_up_cb, CB_ADDSTRING, 0, w.as_ptr() as Lparam);
+                    }
+                    SendMessageW(h_bench_up_cb, CB_SETCURSEL, 0, 0);
                 }
                 let h_bench_btn = make_child(
                     hwnd, hinst, "BUTTON", "Benchmark (VIrage)",
                     WS_TABSTOP | BS_PUSHBUTTON, 0,
-                    486, 574, 174, 34, ID_BTN_BENCHMARK, ui.font_regular,
+                    502, 574, 158, 34, ID_BTN_BENCHMARK, ui.font_regular,
                 );
-                if !h_bench_cb.is_null() && !h_bench_btn.is_null() {
-                    let (mut rc_cb, mut rc_btn) = (Rect::default(), Rect::default());
-                    if GetWindowRect(h_bench_cb, &mut rc_cb) != 0
-                        && GetWindowRect(h_bench_btn, &mut rc_btn) != 0
-                    {
-                        let cur_item_h = SendMessageW(h_bench_cb, CB_GETITEMHEIGHT, usize::MAX, 0);
+                if !h_bench_btn.is_null() {
+                    let mut rc_btn = Rect::default();
+                    if GetWindowRect(h_bench_btn, &mut rc_btn) != 0 {
                         let btn_h = (rc_btn.bottom - rc_btn.top) as isize;
-                        let cb_h = (rc_cb.bottom - rc_cb.top) as isize;
-                        let target_item_h = (cur_item_h + (btn_h - cb_h)).max(16);
-                        SendMessageW(h_bench_cb, CB_SETITEMHEIGHT, usize::MAX, target_item_h);
+                        for cb_h_wnd in [h_bench_cb, h_bench_up_cb] {
+                            if !cb_h_wnd.is_null() {
+                                let mut rc_cb = Rect::default();
+                                if GetWindowRect(cb_h_wnd, &mut rc_cb) != 0 {
+                                    let cur_item_h = SendMessageW(cb_h_wnd, CB_GETITEMHEIGHT, usize::MAX, 0);
+                                    let cb_h = (rc_cb.bottom - rc_cb.top) as isize;
+                                    let target_item_h = (cur_item_h + (btn_h - cb_h)).max(16);
+                                    SendMessageW(cb_h_wnd, CB_SETITEMHEIGHT, usize::MAX, target_item_h);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2371,6 +2419,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             if notify == CBN_SELCHANGE {
                 if id == ID_CB_BENCH_MODE {
+                    let mode_idx = unsafe {
+                        let cb = GetDlgItem(hwnd, ID_CB_BENCH_MODE);
+                        if cb.is_null() {
+                            0usize
+                        } else {
+                            let s = SendMessageW(cb, CB_GETCURSEL, 0, 0);
+                            if s >= 0 { s as usize } else { 0usize }
+                        }
+                    };
+                    set_enabled(hwnd, ID_CB_BENCH_UPSCALER, is_portwatch_bench_idx(mode_idx));
+                    return 0;
+                }
+                if id == ID_CB_BENCH_UPSCALER {
                     return 0;
                 }
                 let caps = caps_from_hw(&ui.hw);
@@ -2532,8 +2593,29 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                             }
                         }
                     };
-                    let arg = CHOICES_BENCH_MODE[sel_idx].0;
-                    match Command::new(&launcher).arg(arg).current_dir(&ui.root).spawn() {
+                    let arg_str = CHOICES_BENCH_MODE[sel_idx].0;
+                    let mut bench_args: Vec<String> =
+                        arg_str.split_whitespace().map(str::to_owned).collect();
+                    if is_portwatch_bench_idx(sel_idx) {
+                        let bench_caps = caps_from_hw(&ui.hw);
+                        let bench_ups = allowed_bench_upscalers(&bench_caps);
+                        let up_idx = unsafe {
+                            let cb = GetDlgItem(hwnd, ID_CB_BENCH_UPSCALER);
+                            if cb.is_null() {
+                                0usize
+                            } else {
+                                let s = SendMessageW(cb, CB_GETCURSEL, 0, 0);
+                                if s >= 0 && (s as usize) < bench_ups.len() {
+                                    s as usize
+                                } else {
+                                    0usize
+                                }
+                            }
+                        };
+                        bench_args.push(format!("--bench-upscaler={}", bench_ups[up_idx].0));
+                    }
+                    unsafe { let _ = AllowSetForegroundWindow(u32::MAX); }
+                    match Command::new(&launcher).args(&bench_args).current_dir(&ui.root).spawn() {
                         Ok(_) => unsafe {
                             DestroyWindow(hwnd);
                         },
@@ -2555,6 +2637,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
                         unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR); }
                         return 0;
                     }
+                    unsafe { let _ = AllowSetForegroundWindow(u32::MAX); }
                     match Command::new(&launcher).current_dir(&ui.root).spawn() {
                         Ok(_) => unsafe {
                             DestroyWindow(hwnd);
@@ -2666,7 +2749,7 @@ fn run_gui(hw: hw_detect::HardwareReport, root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("MERLIN v0.0.4 — Game Setup");
+        let title = to_wide("MERLIN v0.0.5 — Game Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -2757,7 +2840,7 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("GameSetup.exe v0.0.4 — Pre-Launch Game & Memory Configurator for MERLIN");
+                println!("GameSetup.exe v0.0.5 — Pre-Launch Game & Memory Configurator for MERLIN");
                 println!("Run with no arguments to open the GUI.");
                 println!("CLI flags:");
                 println!("  --probe                  Print detected GPU/CPU tier & recommended preset");
@@ -3016,5 +3099,18 @@ mod tests {
         assert!(reloaded.safeguards_on);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bench_upscaler_list_filters_dlss_by_gpu_vendor_and_defaults_to_native() {
+        let amd_caps = caps_from_hw(&test_hw_amd_uma());
+        let amd_ups: Vec<&str> = allowed_bench_upscalers(&amd_caps).iter().map(|c| c.0).collect();
+        assert_eq!(amd_ups, vec!["native", "fsr", "xess", "dittosr"]);
+
+        let mut nv_caps = amd_caps;
+        nv_caps.is_nvidia_rtx = true;
+        nv_caps.is_amd = false;
+        let nv_ups: Vec<&str> = allowed_bench_upscalers(&nv_caps).iter().map(|c| c.0).collect();
+        assert_eq!(nv_ups, vec!["native", "dlss", "fsr", "xess", "dittosr"]);
     }
 }

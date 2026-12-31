@@ -1322,7 +1322,11 @@ mod copy {
         const AT_96_DPI: f32 = 0.75;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
-        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+        // Cap full-panel corner scale by back-buffer height (~1.50x at 2160p, ~1.0x at 1440p)
+        // so 300% DPI 4K TVs keep a crisp ~50%-height panel instead of covering 76%+ of screen height.
+        let max_by_height = ((back_height as f32 / 1380.0) * 8.0).floor() / 8.0;
+        let cap = max_by_height.clamp(0.875, 1.625);
+        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, cap)
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];

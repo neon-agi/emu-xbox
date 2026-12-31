@@ -244,9 +244,11 @@ fn look() -> (Option<Figures>, u64) {
     let mut ctx = WatchdogContext::default();
     l.figures = crate::host::host().and_then(|h| {
         let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
-        let os_total = crate::host::os_memory_bytes().map_or(0, |(t, _)| t);
+        let (os_total, os_avail) = crate::host::os_memory_bytes().unwrap_or((0, 0));
+        let dedicated = h.adapter_memory();
         let (system, used) = if h.is_uma() {
             let combined = own_budget.saturating_add(shared_budget / 2);
+            let raw_used = own_used.saturating_add(shared_used);
             let budget = if asked > 0 && !uma_mode() {
                 // Fixed-tier GPU preset (`--card-budget`): honor the preset's exact ceiling
                 // up to the OS DXGI unified limit so 4/6/8/12/16 GB presets never get clamped
@@ -254,19 +256,20 @@ fn look() -> (Option<Figures>, u64) {
                 combined
             } else {
                 let uma_cap =
-                    uma_budget_cap_for(h.adapter_memory(), h.adapter_shared_memory(), os_total, uma_mode());
-                if uma_cap > 0 { combined.min(uma_cap) } else { combined }
+                    uma_budget_cap_for(dedicated, h.adapter_shared_memory(), os_total, uma_mode());
+                let capped = if uma_cap > 0 { combined.min(uma_cap) } else { combined };
+                clamp_uma_budget_by_os_ram(capped, dedicated, raw_used, shared_used, os_avail)
             };
-            let raw_used = own_used.saturating_add(shared_used);
             (budget, effective_vram_used(raw_used, shared_budget))
         } else {
             (own_budget, own_used)
         };
         ctx = WatchdogContext {
             is_uma: h.is_uma(),
-            dedicated: h.adapter_memory(),
+            dedicated,
             shared_used,
             os_total,
+            os_avail,
         };
         Some(Figures {
             budget: if asked == 0 { system } else { system.min(asked) },
@@ -292,9 +295,53 @@ fn look() -> (Option<Figures>, u64) {
     }
     drop(l);
     if let Some(f) = figs {
+        maybe_release_low_os_ram_spares(f, ctx);
         watchdog_tick(f, ctx);
     }
     (figs, heaps)
+}
+
+/// Always-on lossless spare-heap trim for UMA hosts and <= 24 GiB OS-RAM partitions
+/// (e.g. 32 GB UMA configured with an 8 GB or 16 GB BIOS `L1` carveout + 24 GB / 16 GB
+/// Windows OS RAM): returns idle empty `heaps.rs` and `directslab` blocks to the OS
+/// whenever free physical RAM dips below 2.75 GiB, preventing WDDM `CreateHeap` stalls
+/// and OS working-set thrashing without altering any graphics or texture-detail setting.
+fn maybe_release_low_os_ram_spares(f: Figures, ctx: WatchdogContext) {
+    if ctx.os_total == 0 || (!ctx.is_uma && ctx.os_total > (24 << 30)) {
+        return;
+    }
+    static LAST_TRIM: Mutex<Option<Instant>> = Mutex::new(None);
+    let avail_ram = if ctx.os_avail > 0 {
+        ctx.os_avail
+    } else if let Some(a) = crate::host::available_physical_ram() {
+        a
+    } else {
+        return;
+    };
+    if avail_ram >= (2816 << 20) {
+        return;
+    }
+    let now = Instant::now();
+    {
+        let mut last = LAST_TRIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(4)) {
+            return;
+        }
+        *last = Some(now);
+    }
+    let dropped = crate::heaps::let_go_empty_spares();
+    let (slabs_freed, slab_bytes) = crate::directslab::trim();
+    if dropped > 0 || slabs_freed > 0 {
+        tracing::info!(
+            dropped,
+            slabs_freed,
+            slab_mb = slab_bytes >> 20,
+            avail_ram_mb = avail_ram >> 20,
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            "cardmem: low OS RAM on split partition; returned idle empty spare heaps/slabs"
+        );
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -303,6 +350,7 @@ struct WatchdogContext {
     dedicated: u64,
     shared_used: u64,
     os_total: u64,
+    os_avail: u64,
 }
 
 /// Whether reducing dedicated VRAM textures (`kept_mips`, `texture_drop`) can
@@ -671,6 +719,54 @@ fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
     amd && !wine && budget < SHARE_UNDER
 }
 
+/// Physical `L1` headroom reserved on `12..=24 GiB` BIOS UMA carveouts for Windows 11
+/// 4K DWM desktop framebuffers, browser, and background processes (`~1.5–1.65 GiB`
+/// measured on 4K displays). Unlike discrete GPUs, Windows DXGI on UMA reports a
+/// combined `L1 + L0` `LOCAL` budget (`~23.5 GiB` on 32 GB UMA) and does not subtract
+/// other processes' `L1` usage from `adapter_memory()`. Reserving `1,792 MiB` keeps
+/// `MERLIN + DWM` strictly inside physical `L1` (`14.08 GiB` budget / `13.20 GiB`
+/// target on a `16,206 MiB` carveout), preventing `L1 -> L0` OS-RAM spillover while
+/// keeping 1080p (`~8.4 GiB`) and 1440p (`~12.1 GiB`) completely untrimmed.
+const UMA_CARVEOUT_SYSTEM_RESERVE: u64 = 1792 << 20;
+const UMA_OS_RAM_RESERVE: u64 = 2560 << 20;
+const UMA_ACTIVE_TARGET_FLOOR: u64 = 10_752 << 20;
+
+fn usable_uma_carveout(dedicated: u64) -> u64 {
+    if (12 << 30..=24 << 30).contains(&dedicated) {
+        dedicated.saturating_sub(UMA_CARVEOUT_SYSTEM_RESERVE)
+    } else {
+        dedicated
+    }
+}
+
+/// Smoothly bounds the UMA GPU budget by real-time OS physical RAM headroom whenever
+/// GPU allocations spill past the BIOS carveout into Windows OS RAM (`8 GB` or `Auto`
+/// carveout on 32 GB UMA). Because `raw_used + os_avail` is invariant as OS-RAM-backed
+/// `kept_mips` and spare heaps grow or shrink, `(raw_used + os_avail - 2.5 GiB) * 16/15`
+/// yields a non-oscillating budget that trims only unreferenced `kept_mips` cache while
+/// protecting >= 10.5 GiB of active 4K + Ultra RT pools and >= 2.5 GiB free OS RAM.
+fn clamp_uma_budget_by_os_ram(
+    budget: u64,
+    dedicated: u64,
+    raw_used: u64,
+    shared_used: u64,
+    os_avail: u64,
+) -> u64 {
+    let min_budget = UMA_ACTIVE_TARGET_FLOOR * 16 / 15;
+    if os_avail == 0
+        || budget <= min_budget
+        || !gpu_textures_use_os_ram(true, dedicated, raw_used, shared_used)
+    {
+        return budget;
+    }
+    let safe_target = raw_used
+        .saturating_add(os_avail)
+        .saturating_sub(UMA_OS_RAM_RESERVE)
+        .max(UMA_ACTIVE_TARGET_FLOOR);
+    let safe_budget = safe_target.saturating_mul(16) / 15;
+    budget.min(safe_budget)
+}
+
 fn uma_budget_cap_for(dedicated: u64, shared: u64, os_total: u64, full_uma_mode: bool) -> u64 {
     if dedicated == 0 && shared == 0 && os_total == 0 {
         return 0;
@@ -680,11 +776,18 @@ fn uma_budget_cap_for(dedicated: u64, shared: u64, os_total: u64, full_uma_mode:
         if total_uma >= (56 << 30) {
             // 64 GB or more unified RAM (e.g. Strix Halo 64 GB / 128 GB): unlock up to 20.0 GiB
             // unified GPU budget while still leaving 44+ GB for the OS, file cache and CPU heaps.
-            return dedicated.max(20 << 30);
+            return usable_uma_carveout(dedicated).max(20 << 30);
         }
         if total_uma >= (28 << 30) {
-            // 32 GB unified RAM (e.g. Strix Halo even with BIOS UMA = Auto / 512 MB):
-            // unlock up to 15.0 GiB unified GPU budget while keeping 17+ GB for OS & CPU heaps.
+            // 32 GB unified RAM:
+            // - Large BIOS carveout (e.g. 16 GB L1 + 16 GB OS RAM): stay inside usable physical L1
+            //   (`dedicated - 1,792 MiB` for Windows 4K DWM/others) so L1 never spills into the
+            //   tight 16 GB OS-RAM partition.
+            // - Small / Auto BIOS carveout (e.g. 512 MB - 8 GB L1 + 24-31.5 GB OS RAM): unlock
+            //   15.0 GiB unified GPU budget while keeping 17+ GB for OS & CPU heaps.
+            if dedicated >= (12 << 30) {
+                return usable_uma_carveout(dedicated);
+            }
             return dedicated.max(15 << 30);
         }
         if total_uma >= (20 << 30) {
@@ -712,7 +815,7 @@ fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
         // allow up to dedicated + 75% of shared (~6.1 GiB on 16 GB laptop, 12 GiB cap on 32 GB laptop).
         return dedicated.saturating_add(shared.saturating_mul(3) / 4).min(12 << 30);
     }
-    dedicated
+    usable_uma_carveout(dedicated)
         .max(12 << 30)
         .min(dedicated.saturating_add(shared / 2))
 }
@@ -831,8 +934,8 @@ mod placement_budget_tests {
         const MB: u64 = 1 << 20;
         // 8 GB BIOS carveout on 32 GB Strix Halo (8,014 MB L1 + 12,107 MB shared L0) -> 12,288 MB cap
         assert_eq!(uma_budget_cap(8014 * MB, 12107 * MB), 12288 * MB);
-        // 16 GB BIOS carveout on 32 GB Strix Halo (16,384 MB L1 + 8,192 MB shared L0) -> 16,384 MB cap (stays inside L1)
-        assert_eq!(uma_budget_cap(16384 * MB, 8192 * MB), 16384 * MB);
+        // 16 GB BIOS carveout on 32 GB Strix Halo (16,384 MB L1 + 8,192 MB shared L0) -> reserves 1,792 MB for DWM/OS L1
+        assert_eq!(uma_budget_cap(16384 * MB, 8192 * MB), (16384 - 1792) * MB);
         // 4 GB BIOS carveout on 16 GB APU (4,096 MB L1 + 6,144 MB shared L0) -> bounded to 7,168 MB
         assert_eq!(uma_budget_cap(4096 * MB, 6144 * MB), 7168 * MB);
         // BIOS Auto (512 MB L1) on 16 GB laptop (7,680 MB shared) -> 6,272 MB; on 32 GB laptop (15,872 MB shared) -> 12,288 MB
@@ -848,8 +951,9 @@ mod placement_budget_tests {
         assert_eq!(uma_budget_cap_for(4096 * MB, 6144 * MB, 11_900 * MB, true), 6_656 * MB);
         // 24 GB: 10.5 GiB
         assert_eq!(uma_budget_cap_for(512 * MB, 12_000 * MB, 23_000 * MB, true), 10_752 * MB);
-        // 32 GB (16 GB carve-out + ~15.5 GB OS RAM): stays at 15 GiB floor / carve-out
-        assert_eq!(uma_budget_cap_for(16_206 * MB, 8_000 * MB, 15_800 * MB, true), 16_206 * MB);
+        // 32 GB (16 GB carve-out + ~15.8 GB OS RAM): reserves 1,792 MB inside physical L1 for Windows 4K DWM/apps
+        assert_eq!(uma_budget_cap_for(16_206 * MB, 8_000 * MB, 15_800 * MB, true), (16_206 - 1_792) * MB);
+        // 32 GB (512 MB BIOS Auto + ~31 GB OS RAM): 15 GiB unified cap
         assert_eq!(uma_budget_cap_for(512 * MB, 15_872 * MB, 31_000 * MB, true), 15 * GB);
         // 64 GB or more: 20 GiB floor, or the carve-out when that is larger
         assert_eq!(uma_budget_cap_for(512 * MB, 31_000 * MB, 63_000 * MB, true), 20 * GB);
@@ -912,5 +1016,23 @@ mod placement_budget_tests {
         assert_eq!(ram_recover_floor(16 * GB), 1536 * MB);
         assert_eq!(ram_recover_floor(32 * GB), 2560 * MB);
         assert_eq!(ram_recover_floor(0), 2560 * MB);
+    }
+
+    #[test]
+    fn uma_os_ram_clamp_is_invariant_under_cache_trim_and_preserves_active_floor() {
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        // 8 GB carveout + 24 GB OS RAM under 4K + Ultra RT + 6.6 GB apps:
+        // Before trim: 13,000 MB GPU used, 1,400 MB free OS RAM (sum = 14,400 MB).
+        let before = clamp_uma_budget_by_os_ram(15 * GB, 8014 * MB, 13_000 * MB, 0, 1_400 * MB);
+        // After freeing 1,160 MB of dead kept_mips: 11,840 MB GPU used, 2,560 MB free OS RAM.
+        let after = clamp_uma_budget_by_os_ram(15 * GB, 8014 * MB, 11_840 * MB, 0, 2_560 * MB);
+        assert_eq!(before, after);
+        assert!(before < 13 * GB && before > 12 * GB);
+        // Plenty of free OS RAM (1080p / clean boot): full 15 GiB budget untouched.
+        assert_eq!(clamp_uma_budget_by_os_ram(15 * GB, 8014 * MB, 8_400 * MB, 0, 9_500 * MB), 15 * GB);
+        // Extreme background RAM pressure never pushes budget below active 4K RT floor (~11.2 GiB).
+        let floor = clamp_uma_budget_by_os_ram(15 * GB, 8014 * MB, 10_800 * MB, 0, 512 * MB);
+        assert_eq!(floor, (10_752 * MB) * 16 / 15);
     }
 }

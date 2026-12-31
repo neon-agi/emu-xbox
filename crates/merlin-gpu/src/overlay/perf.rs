@@ -287,7 +287,7 @@ mod sampler {
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session_id, toggles};
     use crate::hostmem::{Place, Pool};
 
-    const COLUMNS: u16 = 34;
+    const COLUMNS: u16 = 38;
     fn graph(columns: u16) -> usize {
         usize::from(columns) * 4
     }
@@ -417,6 +417,10 @@ mod sampler {
         upscales: Seen,
         last_drawn: u64,
         world_batches: u8,
+        seen_pools: u32,
+        seen_unnamed: bool,
+        seen_free: bool,
+        seen_small: bool,
     }
 
     impl MediumWorker {
@@ -433,6 +437,10 @@ mod sampler {
                 upscales: Seen::new(crate::dlss::last_upscale().0),
                 last_drawn: crate::draw::drawn(),
                 world_batches: 0,
+                seen_pools: 0,
+                seen_unnamed: false,
+                seen_free: false,
+                seen_small: false,
             }
         }
 
@@ -518,7 +526,7 @@ mod sampler {
 
     fn pair(name: &str, name_tone: Tone, value: impl Into<String>, tone: Tone) -> Row {
         let value = value.into();
-        let room = usize::from(COLUMNS).saturating_sub(merlin_core::i18n::display_width(&value) + 1);
+        let room = usize::from(COLUMNS).saturating_sub(merlin_core::i18n::display_width(&value) + 2);
         Row {
             band: Band::Plain,
             spans: vec![span(0, fit(name, room), name_tone), right(value, tone)],
@@ -530,7 +538,7 @@ mod sampler {
     }
 
     fn device(name: &str, value: String) -> Row {
-        let room = usize::from(COLUMNS).saturating_sub(merlin_core::i18n::display_width(&value) + 1);
+        let room = usize::from(COLUMNS).saturating_sub(merlin_core::i18n::display_width(&value) + 2);
         let name = match name.split_once(' ') {
             Some((maker, rest))
                 if merlin_core::i18n::display_width(name) > room
@@ -594,6 +602,17 @@ mod sampler {
         Some(NAME.get_or_init(|| if name.is_empty() { "GPU".to_owned() } else { name.to_owned() }))
     }
 
+    fn os_ram_display_total(ull_total_phys: u64, installed_smbios: u64) -> u64 {
+        // When a BIOS UMA carveout (e.g. 16 GB L1 on a 32 GB UMA machine) removes >= 2 GiB
+        // from Windows' OS-visible RAM (`ullTotalPhys`), display the actual OS-usable RAM
+        // total (`16 GB`) so `85%  13.4 GB` matches the label instead of showing `(32 GB)`.
+        if installed_smbios > ull_total_phys.saturating_add(2 << 30) || installed_smbios == 0 {
+            ull_total_phys
+        } else {
+            installed_smbios
+        }
+    }
+
     fn ram() -> Option<(u32, u64, u64)> {
         use windows_sys::Win32::System::SystemInformation::{
             GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -613,8 +632,8 @@ mod sampler {
                 0
             }
         });
-        let installed = if installed > 0 { installed } else { m.ullTotalPhys };
-        Some((m.dwMemoryLoad, m.ullTotalPhys.saturating_sub(m.ullAvailPhys), installed))
+        let display_total = os_ram_display_total(m.ullTotalPhys, installed);
+        Some((m.dwMemoryLoad, m.ullTotalPhys.saturating_sub(m.ullAvailPhys), display_total))
     }
 
     fn session_elapsed() -> Option<String> {
@@ -764,41 +783,101 @@ mod sampler {
     const UNNAMED: [u8; 3] = [84, 92, 110];
     const ROW_LEAST: u64 = 64 << 20;
 
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
+    /// Fixed canonical display order for GPU memory pools so rows and colored bars
+    /// never jump/swap positions every 500 ms when pool sizes cross each other.
+    const CANONICAL_POOLS: [Pool; 14] = [
+        Pool::Textures,
+        Pool::Streamed,
+        Pool::RayTracing,
+        Pool::Geometry,
+        Pool::Copies,
+        Pool::Bind,
+        Pool::FedHeap,
+        Pool::AliasPool,
+        Pool::FrameGen,
+        Pool::Sharpen,
+        Pool::DescriptorHeaps,
+        Pool::Upload,
+        Pool::ReadBack,
+        Pool::Diagnostics,
+    ];
+
+    #[allow(clippy::too_many_arguments)]
+    fn memory(
+        rows: &mut Vec<Row>,
+        budget: u64,
+        used: u64,
+        seen_pools: &mut u32,
+        seen_unnamed: &mut bool,
+        seen_free: &mut bool,
+        seen_small: &mut bool,
+    ) {
         let a = crate::hostmem::now();
-        let mut parts: Vec<(&str, u64, [u8; 3])> = a
-            .largest(Place::Card)
-            .into_iter()
-            .map(|(p, bytes)| (p.name(), bytes, colour(p)))
-            .collect();
-        if a.free[Place::Card as usize] > 0 {
-            parts.push((merlin_core::i18n::text("perf.heaps_free"), a.free[Place::Card as usize], FREE));
-        }
-        parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
+        let by_pool: Vec<(Pool, u64)> = a.largest(Place::Card);
+        let bytes_of = |want: Pool| -> u64 {
+            by_pool.iter().find(|&&(p, _)| p == want).map_or(0, |&(_, b)| b)
+        };
         let named = a.total(Place::Card);
         let unnamed = used.saturating_sub(named);
+        let free_bytes = a.free[Place::Card as usize];
+
+        let mut shown_pools: Vec<(&str, u64, [u8; 3])> = Vec::with_capacity(CANONICAL_POOLS.len() + 3);
+        let mut small: u64 = 0;
+        for (idx, &pool) in CANONICAL_POOLS.iter().enumerate() {
+            let bytes = bytes_of(pool);
+            let bit = 1u32 << idx;
+            if bytes >= ROW_LEAST {
+                *seen_pools |= bit;
+            }
+            if (*seen_pools & bit) != 0 && bytes > 0 {
+                shown_pools.push((pool.name(), bytes, colour(pool)));
+            } else {
+                small += bytes;
+            }
+        }
+        if unnamed >= ROW_LEAST {
+            *seen_unnamed = true;
+        }
+        if free_bytes >= ROW_LEAST {
+            *seen_free = true;
+        }
+        if small > 0 {
+            *seen_small = true;
+        }
+
         let scale = budget.max(used).max(named).max(1);
         let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
         let meter = |parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8| Row {
             band: Band::Meter { parts, mark, thick },
             spans: Vec::new(),
         };
-        let stacked = parts
+
+        let mut stacked: Vec<(u16, [u8; 3])> = shown_pools
             .iter()
             .map(|&(_, bytes, c)| (share(bytes), c))
-            .chain([(share(unnamed), UNNAMED)])
             .collect();
-        rows.push(meter(stacked, Some(share(budget)), 4));
         if unnamed > 0 {
-            let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, (merlin_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
+            stacked.push((share(unnamed), UNNAMED));
         }
-        let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
-        parts.retain(|p| p.1 >= ROW_LEAST);
+        if free_bytes > 0 {
+            stacked.push((share(free_bytes), FREE));
+        }
         if small > 0 {
-            parts.push((merlin_core::i18n::text("perf.smaller_pools"), small, OTHER));
+            stacked.push((share(small), OTHER));
         }
-        for (name, bytes, c) in parts {
+        rows.push(meter(stacked, Some(share(budget)), 4));
+
+        if *seen_unnamed && unnamed > 0 {
+            shown_pools.push((merlin_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
+        }
+        if *seen_free && free_bytes > 0 {
+            shown_pools.push((merlin_core::i18n::text("perf.heaps_free"), free_bytes, FREE));
+        }
+        if *seen_small && small > 0 {
+            shown_pools.push((merlin_core::i18n::text("perf.smaller_pools"), small, OTHER));
+        }
+
+        for (name, bytes, c) in shown_pools {
             let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
             let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
             rows.push(Row { band: Band::Plain, spans });
@@ -944,7 +1023,15 @@ mod sampler {
                     format!("{:.1} / {:.1} / {:.1} GB", gb(vram_used), gb(target), gb(budget)),
                     vram_tone,
                 ));
-                memory(&mut rows, budget, vram_used);
+                memory(
+                    &mut rows,
+                    budget,
+                    vram_used,
+                    &mut self.seen_pools,
+                    &mut self.seen_unnamed,
+                    &mut self.seen_free,
+                    &mut self.seen_small,
+                );
                 if g[1][1] >= 1 << 29 {
                     let over_shared = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Value };
                     rows.push(line(
@@ -1098,6 +1185,24 @@ mod sampler {
         fn mode_key_identifies_standard_fsr_ratios() {
             assert_eq!(mode_key(2560, 3840), Some("menu.choice.quality"));
             assert_eq!(mode_key(1280, 2560), Some("menu.choice.performance"));
+        }
+
+        #[test]
+        fn gpu_device_line_never_clips_radeon_8060s_graphics_at_100pct_and_14gb() {
+            let row = super::device("Radeon 8060S Graphics", "100%  14.2 GB".to_owned());
+            assert_eq!(row.spans[0].text, "Radeon 8060S Graphics");
+            let left_end = row.spans[0].column as usize + row.spans[0].text.len();
+            let right_start = row.spans[1].column as usize;
+            assert!(right_start >= left_end + 2, "expected >=2 spaces gap, got {} vs {}", left_end, right_start);
+        }
+
+        #[test]
+        fn os_ram_display_total_reflects_os_partition_when_bios_uma_carveout_is_active() {
+            const GB: u64 = 1 << 30;
+            // 32 GB Strix Halo with 16 GB BIOS UMA carveout -> 16 GB OS-visible RAM.
+            assert_eq!(super::os_ram_display_total(16 * GB, 32 * GB), 16 * GB);
+            // Normal 32 GB desktop (31.8 GB OS-visible) -> 32 GB SMBIOS label.
+            assert_eq!(super::os_ram_display_total(31 * GB, 32 * GB), 32 * GB);
         }
     }
 }
