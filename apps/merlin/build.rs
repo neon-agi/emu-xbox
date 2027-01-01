@@ -187,6 +187,15 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// Verified Wave32-safe `[WaveSize(64)]` compute replacements that also compile
+/// a `<hash>.compute.w32.dxil` fallback (`[WaveSize(32)]`) for Wave32-only GPUs
+/// (NVIDIA / Intel Arc), while AMD RDNA keeps the primary Wave64 `.dxil`.
+const WAVE32_FALLBACKS: [&str; 3] = [
+    "93cbd0fbe56c13e3.compute",
+    "f0c91b4d2578f5bf.compute",
+    "fd46520032208bed.compute",
+];
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -196,6 +205,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     rt_counts: bool,
+    include_dir: Option<&Path>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -212,6 +222,9 @@ fn compile(
         "-Qstrip_reflect",
         "-Qstrip_debug",
     ]);
+    if let Some(dir) = include_dir {
+        command.arg("-I").arg(dir);
+    }
     if let Some(size) = heap_size {
         command.arg(format!("-DMERLIN_VIEW_HEAP_SIZE={size}u"));
     }
@@ -255,8 +268,9 @@ fn replacements() {
     let rt_counts_stamp = repo.join("target").join(".shader-replace-rt-counts");
     let rt_counts_tag = if rt_counts_enabled { "1" } else { "0" };
     let rt_counts_changed = std::fs::read_to_string(&rt_counts_stamp).ok().as_deref() != Some(rt_counts_tag);
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, bool)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, bool, Option<PathBuf>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -286,18 +300,39 @@ fn replacements() {
         });
         let uses_rt_counts = source.contains("MERLIN_RT_COUNTS") || source.contains("trace_shadow_rays.hlsli");
         let to = out.join(format!("{name}.dxil"));
-        if !(uses_rt_counts && rt_counts_changed)
-            && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
-        {
-            continue;
+        let needs_primary = (uses_rt_counts && rt_counts_changed)
+            || !modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        if needs_primary {
+            jobs.push((
+                path.clone(),
+                to,
+                profile,
+                uses_layout.then_some(1_000_000),
+                uses_rt_counts && rt_counts_enabled,
+                None,
+            ));
         }
-        jobs.push((
-            path.as_path(),
-            to,
-            profile,
-            uses_layout.then_some(1_000_000),
-            uses_rt_counts && rt_counts_enabled,
-        ));
+        if WAVE32_FALLBACKS.contains(&name) && source.contains("[WaveSize(64)]") {
+            let to_w32 = out.join(format!("{name}.w32.dxil"));
+            let needs_w32 = (uses_rt_counts && rt_counts_changed)
+                || !modified(&to_w32).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+            if needs_w32 {
+                let w32_src = source.replace("[WaveSize(64)]", "[WaveSize(32)]");
+                let tmp_hlsl = out_dir.join(format!("{name}.w32.hlsl"));
+                if let Err(e) = std::fs::write(&tmp_hlsl, w32_src) {
+                    failed.push(format!("{}: {e}", tmp_hlsl.display()));
+                } else {
+                    jobs.push((
+                        tmp_hlsl,
+                        to_w32,
+                        profile,
+                        uses_layout.then_some(1_000_000),
+                        uses_rt_counts && rt_counts_enabled,
+                        Some(sources.clone()),
+                    ));
+                }
+            }
+        }
     }
     if !jobs.is_empty() {
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
@@ -309,10 +344,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, rt_counts)) = jobs.get(index) else {
+                        let Some((from, to, profile, heap_size, rt_counts, inc)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, rt_counts) {
+                        if let Err(e) = compile(&compiler, from, to, profile, *heap_size, *rt_counts, inc.as_deref()) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

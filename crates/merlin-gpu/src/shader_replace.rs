@@ -132,6 +132,16 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// Optional `[WaveSize(32)]` companion container (`<hash>.<stage>.w32.dxil`)
+/// used on 32-lane hosts (NVIDIA, Intel) when the primary `.dxil` requires
+/// `min_wave_lanes > 32` (`[WaveSize(64)]`).
+struct Wave32Variant {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    digest_set: bool,
+    bindings: Vec<Binding>,
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -141,6 +151,9 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// Optional Wave32 fallback container (`<hash>.<stage>.w32.dxil`), used on
+    /// 32-lane hosts when `min_wave_lanes > 32`.
+    w32: Option<Wave32Variant>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -237,6 +250,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (wave32_fallbacks, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".w32.dxil")));
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -245,6 +261,27 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             Err(why) => {
                 refused += 1;
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+            }
+        }
+    }
+    for path in wave32_fallbacks {
+        match load_variant(&path, ".w32.dxil") {
+            Ok((key, variant)) => {
+                if let Some(file) = files.get_mut(&key) {
+                    file.w32 = Some(variant);
+                } else {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %path.display(),
+                        "shader replacement wave32 fallback refused: no usable {}.{}.dxil beside it",
+                        key.0,
+                        key.1
+                    );
+                }
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "shader replacement wave32 fallback refused: {why}");
             }
         }
     }
@@ -306,6 +343,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
+        with_wave32_fallback = files.values().filter(|f| f.w32.is_some()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
         "shader replacements: folder read"
@@ -438,14 +476,13 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
-/// A file of the folder: its key (hash, stage) and contents, or why it is
-/// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+/// Loads and validates a DXIL replacement container named `<hash>.<stage><suffix>`.
+fn load_variant(path: &Path, suffix: &str) -> Result<((String, &'static str), Wave32Variant), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
-        return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
-        );
+    let Some((hash, stage, kind)) = key(name, suffix) else {
+        return Err(format!(
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>{suffix} (or .views, a declaration)"
+        ));
     };
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
@@ -466,18 +503,26 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     if digest_set {
         bytes[4..20].copy_from_slice(&digest);
     }
+    Ok(((hash, stage), Wave32Variant { path: path.to_owned(), bytes, digest_set, bindings }))
+}
+
+/// A file of the folder: its key (hash, stage) and contents, or why it is
+/// refused.
+fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+    let (key, v) = load_variant(path, ".dxil")?;
     let file = File {
-        path: path.to_owned(),
-        bytes,
-        digest_set,
-        bindings,
+        path: v.path,
+        bytes: v.bytes,
+        digest_set: v.digest_set,
+        bindings: v.bindings,
+        w32: None,
         views: Vec::new(),
         heap: false,
         keep_translation_views: false,
         min_wave_lanes: 0,
         interface: None,
     };
-    Ok(((hash, stage), file))
+    Ok((key, file))
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -577,8 +622,8 @@ fn views_text(views: &[View]) -> String {
 }
 
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
-fn reads_positions(file: &File) -> bool {
-    file.bindings.iter().any(|b| {
+fn reads_positions(bindings: &[Binding]) -> bool {
+    bindings.iter().any(|b| {
         b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
     })
 }
@@ -637,17 +682,24 @@ pub fn replaces(container: &[u8]) -> bool {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    if file.min_wave_lanes > 32 && merlin_shader::emit::host_uses_wave32() {
-        tracing::info!(
-            hash,
-            stage,
-            min_wave_lanes = file.min_wave_lanes,
-            file = %file.path.display(),
-            "shader replacement skipped: requires wave size >= {} (host uses 32-lane waves); using translation",
-            file.min_wave_lanes
-        );
-        return None;
-    }
+    let (active_path, active_bytes, active_digest_set, active_bindings, wave32_fallback) =
+        if file.min_wave_lanes > 32 && merlin_shader::emit::host_uses_wave32() {
+            if let Some(ref w32) = file.w32 {
+                (&w32.path, &w32.bytes, w32.digest_set, &w32.bindings, true)
+            } else {
+                tracing::info!(
+                    hash,
+                    stage,
+                    min_wave_lanes = file.min_wave_lanes,
+                    file = %file.path.display(),
+                    "shader replacement skipped: requires wave size >= {} (host uses 32-lane waves); using translation",
+                    file.min_wave_lanes
+                );
+                return None;
+            }
+        } else {
+            (&file.path, &file.bytes, file.digest_set, &file.bindings, false)
+        };
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -655,7 +707,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             tracing::warn!(
                 hash,
                 stage,
-                file = %file.path.display(),
+                file = %active_path.display(),
                 "shader replacement refused: {why}; the translation is used"
             );
             return None;
@@ -666,7 +718,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // HLSL shaders receive stripped `t252` words and still read `t253`, which
     // the host always keeps populated.
     if !with.root_srvs.contains(&SLOT_SHIFTS)
-        && file.bindings.iter().any(|b| {
+        && active_bindings.iter().any(|b| {
             b.kind == 4
                 && !b.structure
                 && b.space == ROOT_CBV_SPACE
@@ -676,7 +728,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     {
         with.root_srvs.push(SLOT_SHIFTS);
     }
-    let undeclared = file.bindings.iter().find_map(|b| {
+    let undeclared = active_bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
     });
@@ -685,7 +737,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         tracing::warn!(
             hash,
             stage,
-            file = %file.path.display(),
+            file = %active_path.display(),
             "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
              declares: {}); the translation is used",
             interface(&with)
@@ -693,7 +745,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    host.dxil = file.bytes.clone();
+    host.dxil = active_bytes.clone();
     if !file.keep_translation_views {
         // The replacement's own code says how it reads its views: no place is
         // shown an unsigned twin for it (`crate::halves`).
@@ -723,19 +775,20 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     tracing::info!(
         hash,
         stage,
-        file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
-        digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
+        file = %active_path.display(),
+        size = active_bytes.len(),
+        blake3 = %&blake3::hash(active_bytes).to_hex()[..16],
+        vkd3d_hash = format_args!("{:016x}", fnv1(active_bytes)),
+        digest = if active_digest_set { "set (the file's did not match)" } else { "kept" },
+        wave32_fallback,
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
         keep_translation_views = file.keep_translation_views,
-        positions = if reads_positions(file) { "read" } else { "not read" },
+        positions = if reads_positions(active_bindings) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
     );
-    Some(&file.path)
+    Some(active_path)
 }
 
     /// Whether this replacement keeps the translator's `slot_views` and packed
@@ -972,5 +1025,16 @@ mod tests {
             );
         }
         assert!(checked >= 3, "expected at least 3 [WaveSize(64)] shader overrides, found {checked}");
+    }
+
+    #[test]
+    fn wave32_fallback_suffix_parses() {
+        for stem in ["93cbd0fbe56c13e3.compute", "f0c91b4d2578f5bf.compute", "fd46520032208bed.compute"] {
+            let name = format!("{stem}.w32.dxil");
+            let parsed = key(&name, ".w32.dxil").expect("valid w32.dxil filename");
+            assert_eq!(parsed.1, "compute");
+            assert_eq!(parsed.2, ShaderKind::Compute);
+        }
+        assert!(key("93cbd0fbe56c13e3.compute.dxil", ".w32.dxil").is_none());
     }
 }

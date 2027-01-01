@@ -2688,7 +2688,9 @@ impl Shadow {
             return Some(shadow);
         }
         let mut slab_slice: Option<crate::directslab::Slice> = None;
-        let (buffer, data, direct_uploaded) = if h.uma_direct_bufobj() || !crate::cardmem::may_place(size) {
+        let use_wb_l0 = h.uma_direct_bufobj()
+            || (!crate::cardmem::may_place(size) && crate::cardmem::allow_discrete_l0_spill());
+        let (buffer, data, direct_uploaded) = if use_wb_l0 {
             if let Some(sl) = crate::directslab::alloc_wb_l0(len, |sb| h.shared_buffer(crate::hostmem::Pool::Copies, sb)) {
                 let buf = sl.resource().clone();
                 let ptr = sl.data;

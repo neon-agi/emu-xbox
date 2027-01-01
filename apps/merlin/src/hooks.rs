@@ -1113,10 +1113,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let is_block_written = |idx: usize| -> bool {
+        idx < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + idx) as *const u8).read_volatile() } & 1 != 0
+    };
+    if is_block_written(index) || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
@@ -1134,10 +1136,16 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
+    if is_block_written(index) {
+        drop(held);
+        return original(context, block);
+    }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    let drained = merlin_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
     drop(held);
     result
 }
@@ -2666,13 +2674,17 @@ unsafe extern "system" fn fence_wait_hook(
                         return;
                     }
                 }
+                // `fence::set()` calls `WakeByAddressAll` on every GPU fence advance,
+                // so a 100 ms safety timeout avoids 1 ms OS timer wake storms while
+                // still waking immediately when the GPU signals.
+                const FENCE_WAIT_TIMEOUT_MS: u32 = 100;
                 while cur != u64::MAX && (cur.wrapping_sub(target) & (1u64 << 55)) != 0 {
                     unsafe {
                         wait_fn(
                             addr.cast(),
                             (&raw const cur).cast(),
                             core::mem::size_of::<u64>(),
-                            1,
+                            FENCE_WAIT_TIMEOUT_MS,
                         );
                     }
                     cur = unsafe { core::ptr::read_volatile(addr) };

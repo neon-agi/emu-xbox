@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -531,6 +531,279 @@ pub(crate) struct State {
     /// `(heap_key, buffer_raw_ptr, offset, aligned_size) -> host_slot_index`.
     /// Cleared in `tables_done()` and `clear()` when dynamic slots are released.
     const_raw_srv_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// 2-way set-associative L1 memo (16 KiB) for staged descriptor records in this list
+    /// (`MERLIN_STAGED_MEMO`, adapted from DarlingLucia).
+    staged_memo: StagedMemo,
+    /// 256-entry L1 open-addressed cache for steady `readable()` calls within the current
+    /// list epochs (`MERLIN_READ_DEDUP`, adapted from DarlingLucia).
+    read_dedup: ReadDedup,
+}
+
+const READ_DEDUP_LEN: usize = 256;
+
+fn read_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MERLIN_READ_DEDUP").as_deref() != Ok("0"))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ReadDedupEntry {
+    key: u64,
+    epoch: u16,
+    steady_tag: u8,
+    kind_tag: u8,
+    _pad: u32,
+}
+
+struct ReadDedup {
+    entries: Box<[ReadDedupEntry; READ_DEDUP_LEN]>,
+    epoch: u16,
+    list_id: u64,
+    refresh_epoch: u64,
+    tex_writes: u64,
+    opened: u64,
+    enabled: bool,
+}
+
+impl Default for ReadDedup {
+    fn default() -> Self {
+        Self {
+            entries: Box::new([ReadDedupEntry::default(); READ_DEDUP_LEN]),
+            epoch: 1,
+            list_id: 0,
+            refresh_epoch: 0,
+            tex_writes: 0,
+            opened: 0,
+            enabled: read_dedup_enabled(),
+        }
+    }
+}
+
+impl ReadDedup {
+    fn invalidate(&mut self) {
+        self.list_id = 0;
+        self.bump();
+    }
+
+    #[inline]
+    fn bump(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.fill(ReadDedupEntry::default());
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn sync(&mut self, list: &HostList) {
+        let id = list.id();
+        let refresh = list.refresh_key().1;
+        let tex = list.texture_writes();
+        let opened = crate::bufobj::opened();
+        if self.list_id != id || self.refresh_epoch != refresh || self.tex_writes != tex || self.opened != opened {
+            self.list_id = id;
+            self.refresh_epoch = refresh;
+            self.tex_writes = tex;
+            self.opened = opened;
+            self.bump();
+        }
+    }
+
+    #[inline]
+    fn encode_steady(s: Steady) -> u8 {
+        match s {
+            Steady::Read => 1,
+            Steady::Any => 2,
+            Steady::Held { writes: false } => 3,
+            Steady::Held { writes: true } => 4,
+            Steady::Object => 5,
+            Steady::Texture => 6,
+        }
+    }
+
+    #[inline]
+    fn decode_steady(tag: u8) -> Option<Steady> {
+        match tag {
+            1 => Some(Steady::Read),
+            2 => Some(Steady::Any),
+            3 => Some(Steady::Held { writes: false }),
+            4 => Some(Steady::Held { writes: true }),
+            5 => Some(Steady::Object),
+            6 => Some(Steady::Texture),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn kind_tag(kind: ResourceType) -> u8 {
+        match kind {
+            ResourceType::Srv => 1,
+            ResourceType::Uav => 2,
+            ResourceType::Cbv => 3,
+            _ => 4,
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, list: &HostList, key: u64, kind: ResourceType) -> Option<Steady> {
+        if cfg!(feature = "diagnostics") || !self.enabled || key == 0 {
+            return None;
+        }
+        self.sync(list);
+        let kt = Self::kind_tag(kind);
+        let idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(kt)) >> (64 - READ_DEDUP_LEN.ilog2())) as usize;
+        let e = self.entries[idx];
+        if e.epoch == self.epoch && e.key == key && e.kind_tag == kt {
+            Self::decode_steady(e.steady_tag)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, kind: ResourceType, steady: Steady) {
+        if cfg!(feature = "diagnostics") || !self.enabled || key == 0 {
+            return;
+        }
+        let kt = Self::kind_tag(kind);
+        let idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(kt)) >> (64 - READ_DEDUP_LEN.ilog2())) as usize;
+        self.entries[idx] = ReadDedupEntry {
+            key,
+            epoch: self.epoch,
+            steady_tag: Self::encode_steady(steady),
+            kind_tag: kt,
+            _pad: 0,
+        };
+    }
+}
+
+const STAGED_MEMO_LEN: usize = 1024;
+
+fn staged_memo_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MERLIN_STAGED_MEMO").as_deref() != Ok("0"))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StagedMemoEntry {
+    key: u64,
+    slot: u32,
+    epoch: u16,
+    flags: u8,
+    _pad: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<StagedMemoEntry>() == 16);
+
+impl StagedMemoEntry {
+    #[inline]
+    fn texture(self) -> bool {
+        self.flags & 1 != 0
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct StagedScope {
+    heap_key: usize,
+    list_id: u64,
+    live_serial: u64,
+    moved: u64,
+}
+
+struct StagedMemo {
+    entries: Box<[StagedMemoEntry; STAGED_MEMO_LEN]>,
+    epoch: u16,
+    scope: StagedScope,
+    enabled: bool,
+}
+
+impl Default for StagedMemo {
+    fn default() -> Self {
+        Self {
+            entries: Box::new([StagedMemoEntry::default(); STAGED_MEMO_LEN]),
+            epoch: 1,
+            scope: StagedScope::default(),
+            enabled: staged_memo_enabled(),
+        }
+    }
+}
+
+impl StagedMemo {
+    fn invalidate(&mut self) {
+        self.scope = StagedScope::default();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.fill(StagedMemoEntry::default());
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn sync(&mut self, scope: StagedScope) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.entries.fill(StagedMemoEntry::default());
+                self.epoch = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn key(r: &crate::descriptor::Record) -> u64 {
+        (u64::from(r.generation) << 32) | u64::from(r.i)
+    }
+
+    #[inline]
+    fn index(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_LEN.ilog2())) as usize
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, slot: u32, texture: bool) {
+        if !self.enabled || key == 0 {
+            return;
+        }
+        let i0 = Self::index(key);
+        let i1 = i0 ^ 1;
+        let entry = StagedMemoEntry { key, slot, epoch: self.epoch, flags: u8::from(texture), _pad: 0 };
+        let e0 = self.entries[i0];
+        if e0.epoch != self.epoch || e0.key == key {
+            self.entries[i0] = entry;
+        } else {
+            self.entries[i1] = entry;
+        }
+    }
+
+    #[inline]
+    fn repeat(
+        &self,
+        key: u64,
+        seen: &mut Seen,
+        read: bool,
+        ready: impl FnOnce(&mut Seen, usize, bool) -> Option<Lasts>,
+    ) -> Option<(StagedMemoEntry, Option<Lasts>)> {
+        if !self.enabled || key == 0 {
+            return None;
+        }
+        let i0 = Self::index(key);
+        let e0 = self.entries[i0];
+        let hit = if e0.epoch == self.epoch && e0.key == key {
+            e0
+        } else {
+            let e1 = self.entries[i0 ^ 1];
+            if e1.epoch == self.epoch && e1.key == key { e1 } else { return None }
+        };
+        let n = crate::descriptor::stage::numbered(hit.slot)?;
+        if !seen.named.test(n) {
+            return None;
+        }
+        let lasts = ready(seen, n, hit.texture());
+        (lasts.is_some() || !read).then_some((hit, lasts))
+    }
 }
 
 static CONST_RAW_SRV_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -883,6 +1156,8 @@ impl State {
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
+        self.staged_memo.invalidate();
+        self.read_dedup.invalidate();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -2339,6 +2614,51 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Resets D3D12X tracked state and binds `pipeline` when a second small
+    /// deferred list is coalesced onto an already-open host command list,
+    /// keeping previously allocated dynamic descriptor slots and upload blocks
+    /// alive until the combined host list executes.
+    pub(crate) fn reset_for_merge(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.reuse();
+        self.compute.reuse();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.reuse();
+        self.depth = 0;
+        self.targets_key = 0;
+        self.depth_state = 0;
+        self.targets_noted = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.target_handles.reuse();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.target_views.reuse();
+        self.depth_view = None;
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.quad_unused = false;
+        }
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.heap_tables = [(0, [0; 2], 0); 2];
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        self.input_vertex = None;
+        self.input_index = None;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -2404,6 +2724,8 @@ impl State {
             input_copies,
             const_raw_srv_cache,
             constants_at,
+            staged_memo,
+            read_dedup,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2474,6 +2796,8 @@ impl State {
         input_copies.reuse();
         const_raw_srv_cache.reuse();
         constants_at.reuse();
+        staged_memo.invalidate();
+        read_dedup.invalidate();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2682,13 +3006,19 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+    }
+
+    /// [`Self::set_table`] with `crate::tablefill::noted(handle)` already
+    /// captured on the recording thread (for deferred translation in `list::thin`).
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -5543,6 +5873,12 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        self.staged_memo.sync(StagedScope {
+            heap_key,
+            list_id: list.id(),
+            live_serial: live,
+            moved: now.moved,
+        });
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -5606,6 +5942,10 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let _table = match described {
+                Described::Persistent(i) => crate::list::table_reading(i),
+                _ => None,
+            };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -6187,7 +6527,13 @@ impl State {
             if let Some(taken) = stage::find(&r, &self.live)
                 && taken.index() == slot
             {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
+                let key = StagedMemo::key(&r);
+                let steady = self.read_dedup.get(list, key, kind).or_else(|| {
+                    let s = readable(list, kind, taken.view(), Some(&taken))?;
+                    self.read_dedup.insert(key, kind, s);
+                    Some(s)
+                });
+                return match steady {
                     Some(steady) if self.seen.named.test(n) => {
                         self.seen.made_ready(list, n, steady);
                         Some(steady.lasts())
@@ -6198,7 +6544,15 @@ impl State {
         }
         match crate::descriptor::view(handle) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+            Some(view) => {
+                let dkey = (handle ^ (u64::from(word) << 32)) | 1;
+                if let Some(steady) = self.read_dedup.get(list, dkey, kind) {
+                    return Some(steady.lasts());
+                }
+                let steady = readable(list, kind, &view, None)?;
+                self.read_dedup.insert(dkey, kind, steady);
+                Some(steady.lasts())
+            }
         }
     }
 
@@ -6351,6 +6705,23 @@ impl State {
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
         let record = crate::descriptor::staged_record(handle);
+        if staged_here
+            && let Some(r) = &record
+            && let Some((e, ready)) = self.staged_memo.repeat(
+                StagedMemo::key(r),
+                &mut self.seen,
+                read,
+                |seen, n, texture| seen.ready(list, n, kind, texture),
+            )
+        {
+            #[cfg(feature = "diagnostics")]
+            self.repeat_checked(list, r, read && !e.texture());
+            count_view(Sight::Repeat);
+            count(staged_kind);
+            as_constants();
+            let lasts = ready.unwrap_or(Lasts::Counts);
+            return Some(Entry { word: pack_table_word(e.slot, host), owed: ready.is_none(), lasts, own: Own::None });
+        }
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6361,6 +6732,9 @@ impl State {
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
+                if !cfg!(feature = "diagnostics") || ready.is_some() {
+                    self.staged_memo.insert(StagedMemo::key(r), q.index, q.texture);
+                }
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, r, read && !q.texture);
                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
@@ -6416,6 +6790,9 @@ impl State {
                         }
                     }
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    if n.is_some() && why == 0 {
+                        self.staged_memo.insert(StagedMemo::key(&r), index, texture);
+                    }
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())

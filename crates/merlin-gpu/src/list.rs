@@ -12,6 +12,8 @@
 
 use std::mem::offset_of;
 
+mod thin;
+
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -133,6 +135,8 @@ struct List {
     syncs: std::sync::atomic::AtomicU32,
     /// Accumulated command units toward the 64 KiB Intel Battlemage list cut.
     cut_units: u32,
+    /// Deferred word-stream front when `MERLIN_DEFER_LISTS` is active.
+    thin: thin::Front,
 }
 
 const INTEL_LIST_CUT_MAX: u32 = 192;
@@ -345,6 +349,7 @@ pub(crate) fn is_open_direct(this: This) -> bool {
 }
 
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let this = thin::for_external(this);
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -389,6 +394,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let this = thin::for_external(this);
     if this.is_null() {
         return None;
     }
@@ -417,6 +423,7 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
+    let this = if this.is_null() { this } else { thin::for_external(this) };
     if this.is_null() {
         return None;
     }
@@ -1294,6 +1301,65 @@ pub(crate) extern "system" fn create_list_x(
     new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
+/// How a list is made ([`boxed`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Made {
+    Title,
+    Front,
+    Back,
+}
+
+fn back_list_boxed(kind: u32) -> Box<List> {
+    boxed(kind, std::ptr::null(), Made::Back)
+}
+
+fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
+    let alloc_kind = crate::queues::alloc_kind_for(crate::queues::for_kind(kind));
+    Box::new(List {
+        object: match (crate::device::newer(), made == Made::Front) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            (false, true) => Object::new(&THIN_FUNCTIONS),
+        },
+        kind,
+        put: [0; 5],
+        reserved: [0; 64],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        uploads: Default::default(),
+        host: match made {
+            Made::Title => {
+                if keep_command_memory() {
+                    fresh_list(alloc_kind)
+                } else {
+                    crate::host::host().and_then(|h| {
+                        let mut list = h.new_list_for(alloc_kind).ok()?;
+                        list.mark_title();
+                        Some(list)
+                    })
+                }
+            }
+            Made::Front => None,
+            Made::Back => spare_list(alloc_kind),
+        },
+        state: {
+            let mut state = Box::new(crate::draw::State::default());
+            state.set_pipeline(pipeline);
+            std::sync::Mutex::new(state)
+        },
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        taken: std::sync::atomic::AtomicBool::new(false),
+        worked: std::sync::atomic::AtomicBool::new(false),
+        syncs: std::sync::atomic::AtomicU32::new(0),
+        cut_units: 0,
+        thin: thin::Front::default(),
+    })
+}
+
 /// `pipeline` is the list's initial pipeline (null: none), bound until the
 /// title sets another, as after a reset.
 fn new_list(
@@ -1307,45 +1373,12 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
-    let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
-        },
-        kind,
-        put: [0; 5],
-        reserved: [0; 64],
-        graphics_root_headers: [0; 128],
-        compute_root_headers: [0; 128],
-        pipeline_shadow: [0; 8],
-        newer: [0; 256],
-        uploads: Default::default(),
-        host: {
-            let alloc_kind = crate::queues::alloc_kind_for(crate::queues::for_kind(kind));
-            if keep_command_memory() {
-                fresh_list(alloc_kind)
-            } else {
-                crate::host::host().and_then(|h| {
-                    let mut list = h.new_list_for(alloc_kind).ok()?;
-                    list.mark_title();
-                    Some(list)
-                })
-            }
-        },
-        state: {
-            let mut state = Box::new(crate::draw::State::default());
-            state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
-        },
-        earlier: Vec::new(),
-        gate: Vec::new(),
-        taken: std::sync::atomic::AtomicBool::new(false),
-        worked: std::sync::atomic::AtomicBool::new(false),
-        syncs: std::sync::atomic::AtomicU32::new(0),
-        cut_units: 0,
-    });
-    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+    if thin::on() {
+        let mut list = boxed(kind, pipeline, Made::Front);
+        list.thin.begin(kind, pipeline);
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    object::hand_out(LIST, boxed(kind, pipeline, Made::Title), iid, &LIST_IIDS, out)
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1387,7 +1420,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let drained = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    if !drained.is_empty() {
+        thin::recycle_uploads(drained);
+    }
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
@@ -1414,6 +1450,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     });
     S_OK
+}
+
+/// Resets tracked D3D12X per-list state and binds `pipeline` on an already-open
+/// host command list when consecutive small thin-recorded lists are coalesced.
+pub(super) fn reset_state(this: This, pipeline: This) {
+    with_state(this, |_, state| {
+        state.reset_for_merge(pipeline);
+    });
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -2689,7 +2733,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `MERLIN_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
         {
@@ -2890,6 +2934,60 @@ fn count_draw() {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_indirect_with_state(
+    list: &crate::host::HostList,
+    s: &mut crate::draw::State,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    let Some((stride, args)) = crate::signature::layout(signature) else {
+        return;
+    };
+    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let mut ran = false;
+    if let ([[kind, ..]], Some(address)) = (args, address)
+        && (count.is_null() || counter.is_some())
+    {
+        const DISPATCH: u32 = 2;
+        const DISPATCH_SINGLE: u32 = 105;
+        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+        if kind != DISPATCH {
+            s.queried(list, ran);
+        }
+    } else {
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::note_why(format!(
+            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
+            address.is_some(),
+            count.is_null() || counter.is_some()
+        ));
+    }
+    if ran {
+        return;
+    }
+    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&(signature as usize)) {
+        seen.push(signature as usize);
+        tracing::warn!(
+            stride,
+            ?args,
+            max,
+            address = ?address.map(|a| format!("{a:#x}")),
+            counted = !count.is_null(),
+            "indirect execution: dropped (said once per signature)"
+        );
+    }
+}
+
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -3363,6 +3461,32 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+pub(crate) fn thin_on() -> bool {
+    thin::on()
+}
+
+pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
+    thin::submitted(lists)
+}
+
+pub fn thin_drain() -> Option<impl Sized> {
+    thin::drain()
+}
+
+pub(crate) fn table_reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    thin::reading(i)
+}
+
+pub(crate) fn tables_rewriting() -> bool {
+    thin::rewriting()
+}
+
+pub(crate) fn table_writing(i: u32) {
+    thin::table_writing(i);
+}
 
 #[cfg(test)]
 mod tests {

@@ -68,6 +68,7 @@ pub use merlin_gpu::descriptor::view_slot_freed;
 pub use merlin_gpu::descriptor::view_slot_freeing;
 pub use merlin_gpu::frame;
 pub use merlin_gpu::heapfeed;
+pub use merlin_gpu::list::thin_drain;
 pub use merlin_gpu::mips;
 pub use merlin_gpu::overlay;
 pub use merlin_gpu::safeguards;

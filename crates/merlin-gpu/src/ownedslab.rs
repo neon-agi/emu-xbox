@@ -220,7 +220,7 @@ fn on() -> bool {
 fn make() -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let (heap_bytes, _) = slab_limits();
-    let properties = if crate::cardmem::may_place(heap_bytes) {
+    let properties = if crate::cardmem::may_place(heap_bytes) || !crate::cardmem::allow_discrete_l0_spill() {
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()

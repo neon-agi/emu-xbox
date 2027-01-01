@@ -2,6 +2,27 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.0.7 — MERLIN] - 2027-01-02
+
+### Added
+- **Deferred Parallel Command-List Recording & Sharded Persistent-Table Locks (`crates/merlin-gpu/src/list/thin.rs`, `MERLIN_DEFER_LISTS`):**
+  - Buffered command-list calls on title recording threads and translated them in parallel across a dedicated `merlin-list-*` worker pool (4 workers on >12 logical CPUs), with `CaptureShadow` deduplication, per-table sharded `RwLock` synchronization (`LOCKS[128][33]`), and small-submission front coalescing (`MERLIN_MERGE_SUBMIT_LISTS=1`) while respecting Intel `list_cut()` and mesh-shader boundaries.
+- **Fed Graphics Heap Small-Write Coalescing & Thread-Local Batching (`crates/merlin-gpu/src/heapfeed.rs`):**
+  - Added small-write span coalescing (`MERLIN_HEAP_COALESCE`, `MERLIN_HEAP_COALESCE_GAP`), thread-local write batching (`MERLIN_HEAP_TLS_BATCH`), and lock-free staging write-combining copies with `_mm_sfence()` for discrete NVIDIA/AMD/Intel GPUs, dramatically reducing copy-queue submission overhead while preserving MERLIN's direct-mapped parallel UMA `GPU_UPLOAD` fast path on Strix Halo / UMA APUs.
+- **L1 Descriptor Stage Memo & Steady-Read Deduplication (`crates/merlin-gpu/src/draw.rs`):**
+  - Added a 2-way set-associative 16 KiB `StagedMemo` (`MERLIN_STAGED_MEMO=1`, preserving packed `t252` shift bits) and a 256-entry L1 `ReadDedup` cache (`MERLIN_READ_DEDUP=1`) for steady `readable()` calls within active command-list epochs, lowering CPU frame-preparation time on both discrete and UMA systems.
+- **Universal Dynamic UMA & Strict Discrete `L1` VRAM Budget Policy (`cardmem.rs`, `mips.rs`, `ownedslab.rs`, `shadow.rs`, `host.rs`, `tools/safeguards.rs`):**
+  - Unified UMA VRAM sizing across 16 GB, 32 GB, 64 GB, and 128 GB+ systems: guaranteed physical `L1` carveout plus dynamic `L0` bounded by live free OS RAM (minus a spike reserve) up to a 50% total-UMA ceiling, preventing OS RAM starvation under `UMA Auto` and split carveouts.
+  - Enforced strict dedicated `L1` VRAM ceilings on discrete GPUs (`>= 8 GB` cards disable slow `L0` shared-VRAM spillover by default and scale `kept_mips` caps tightly to `256 MiB` on 6–8 GB and `512 MiB` on 10–12 GB cards).
+- **Wave32 Fallback Shaders for NVIDIA & Intel Arc (`apps/merlin/build.rs`, `shader_replace.rs`):**
+  - Compiled `[WaveSize(32)]` `.w32.dxil` fallback containers alongside the untouched Wave64 `.dxil` overrides for the 3 verified Wave32-safe compute shaders (`93cbd0fbe56c13e3`, `f0c91b4d2578f5bf`, `fd46520032208bed`), enabling all 99/99 shader replacements on Wave32-only GPUs while keeping AMD RDNA 3.5 byte-identical on Wave64.
+
+### Changed
+- **GPU Fence Wait Timeout Tuning (`apps/merlin/src/hooks.rs`):**
+  - Increased `fence_wait_hook` `WaitOnAddress` timeout from `1 ms` to `100 ms` (`FENCE_WAIT_TIMEOUT_MS`) to eliminate 1 kHz idle-thread wakeup churn on GPU-bound discrete and UMA systems, and hardened `global_table_bound` with `thin_drain()` + double-checked `GLOBAL_TABLE_LOCK`.
+- **Attribution (`CREDITS.md`):**
+  - Credited [DarlingLucia](https://github.com/Praisser/DarlingLucia) (`GPL-3.0-or-later`) for adapted deferred command-list recording, fed graphics heap small-write coalescing/TLS batching, `StagedMemo`/`ReadDedup` caches, and `fence_wait` timeout tuning.
+
 ## [v0.0.6 — MERLIN] - 2026-12-31
 
 ### Added

@@ -16962,16 +16962,23 @@ impl Host {
         Some((buffer, heap, offset))
     }
 
-    /// Effective GPU memory capacity in bytes: dedicated VRAM on discrete
-    /// GPUs, or dedicated + half of shared system memory on UMA APUs where
-    /// both pools share the same physical memory bus.
+    /// Effective GPU memory capacity in bytes: strict dedicated `L1` VRAM on
+    /// discrete GPUs, or `max(L1, 50% of total UMA)` on UMA APUs where `L1` and
+    /// `L0` share the same physical memory bus.
     pub(crate) fn effective_gpu_memory(&self) -> u64 {
         let Some(desc) = self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()) else {
             return 0;
         };
         let dedicated = desc.DedicatedVideoMemory as u64;
         if self.uma {
-            dedicated.saturating_add((desc.SharedSystemMemory as u64) / 2)
+            if let Some((os_total, _)) = os_memory_bytes()
+                && os_total > 0
+            {
+                let total_uma = dedicated.saturating_add(os_total);
+                dedicated.max(total_uma / 2)
+            } else {
+                dedicated.saturating_add((desc.SharedSystemMemory as u64) / 2)
+            }
         } else {
             dedicated
         }

@@ -163,6 +163,7 @@ impl Staging {
 
     /// Pointer into an already-cut piece in `arena` for overwriting a sub-range
     /// before submission.
+    #[allow(dead_code)]
     pub(crate) fn arena_ptr(&self, arena: usize, offset: u64, len: u64) -> Option<*mut u8> {
         let a = self.arenas.get(arena)?;
         (offset.checked_add(len)? <= a.used).then(|| unsafe { a.data.add(offset as usize) })
@@ -172,6 +173,7 @@ impl Staging {
     /// place when no other cut happened after it and the current arena has
     /// room, returning the destination pointer for the appended `add_len`
     /// bytes without adding another waiting piece or 16-byte gap.
+    #[allow(dead_code)]
     pub(crate) fn try_extend(&mut self, arena: usize, offset: u64, old_len: u64, add_len: u64) -> Option<*mut u8> {
         if self.current != Some(arena) || add_len == 0 {
             return None;

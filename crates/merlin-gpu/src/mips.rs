@@ -2020,8 +2020,14 @@ fn effective_kept_cap_for(
         if dedicated_bytes > 0 && dedicated_bytes < (5 << 30) {
             return Some(TINY_KEPT_MIPS_MB << 20);
         }
-        if dedicated_bytes >= (5 << 30) && dedicated_bytes < (7 << 30) {
+        if dedicated_bytes >= (5 << 30) && dedicated_bytes < (10 << 30) {
+            // 6 GB & 8 GB discrete cards: cap unreferenced mip cache to 256 MiB so active
+            // textures & buffers stay strictly inside fast dedicated L1 without L0 spill.
             return Some(SMALL_KEPT_MIPS_MB << 20);
+        }
+        if dedicated_bytes >= (10 << 30) && dedicated_bytes < (14 << 30) {
+            // 10–12 GB discrete cards: 512 MiB kept mip cache inside L1.
+            return Some(DEFAULT_UMA_KEPT_MIPS_MB << 20);
         }
         return None;
     }
@@ -2065,10 +2071,11 @@ mod kept_cap_tests {
         assert_eq!(effective_kept_cap(None, true, 8 * GIB, 24 * GIB), Some(512 << 20));
         assert_eq!(effective_kept_cap(Some(""), true, 8 * GIB, 24 * GIB), Some(512 << 20));
         assert_eq!(effective_kept_cap(None, true, 16 * GIB, 16 * GIB), Some(2048 << 20));
-        // Discrete tiers: 4 GB -> 128 MB, 6 GB -> 256 MB, >=8 GB -> None (dynamic cardmem)
+        // Discrete tiers: 4 GB -> 128 MB, 6–8 GB -> 256 MB, 12 GB -> 512 MB, >=16 GB -> None (dynamic cardmem)
         assert_eq!(effective_kept_cap(None, false, 4 * GIB, 16 * GIB), Some(128 << 20));
         assert_eq!(effective_kept_cap(None, false, 6 * GIB, 16 * GIB), Some(256 << 20));
-        assert_eq!(effective_kept_cap(None, false, 8 * GIB, 16 * GIB), None);
+        assert_eq!(effective_kept_cap(None, false, 8 * GIB, 16 * GIB), Some(256 << 20));
+        assert_eq!(effective_kept_cap(None, false, 12 * GIB, 32 * GIB), Some(512 << 20));
         assert_eq!(effective_kept_cap(None, false, 16 * GIB, 32 * GIB), None);
         assert_eq!(effective_kept_cap(Some("1024"), true, 16 * GIB, 16 * GIB), Some(1024 << 20));
         assert_eq!(effective_kept_cap(Some("none"), true, 16 * GIB, 16 * GIB), None);

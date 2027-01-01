@@ -298,18 +298,10 @@ pub fn max_resolution_for(vram: VramTier, total_uma_mb: u64) -> ResolutionTier {
 /// Returns `0` when the default auto-scaled ceiling should be used.
 pub fn wddm_safe_card_budget_mb(caps: &HardwareCaps, vram: VramTier) -> u64 {
     if vram == VramTier::UmaAuto {
-        let total = if caps.total_uma_mb > 0 {
-            caps.total_uma_mb
-        } else {
-            caps.os_ram_mb
-        };
-        return if total < 20_000 {
-            6_500
-        } else if total < 28_000 {
-            10_500
-        } else {
-            0
-        };
+        // Defer to `cardmem`'s live universal UMA formula across all UMA sizes
+        // (16 GB, 24 GB, 32 GB, 64 GB, 128 GB+): L1 dedicated guaranteed + L0
+        // dynamically bounded by live free OS RAM up to 50% of total UMA memory.
+        return 0;
     }
 
     let tier_ceiling = match vram {

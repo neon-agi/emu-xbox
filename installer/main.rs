@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-//! MERLIN-Setup.exe — Native zero-dependency Windows x64 installer for MERLIN v0.0.6
+//! MERLIN-Setup.exe — Native zero-dependency Windows x64 installer for MERLIN v0.0.7
 //! (Multi-Vendor NVIDIA / AMD / Intel & Strix Halo Direct-UMA Runtime).
 //!
 //! Features:
@@ -915,8 +915,8 @@ fn register_uninstall_entry(install_dir: &Path) {
             let bytes = val.to_le_bytes();
             let _ = RegSetValueExW(hkey, wn.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4);
         };
-        set_sz("DisplayName", "MERLIN v0.0.6");
-        set_sz("DisplayVersion", "0.0.6");
+        set_sz("DisplayName", "MERLIN v0.0.7");
+        set_sz("DisplayVersion", "0.0.7");
         set_sz("Publisher", "MERLIN");
         set_sz("InstallLocation", &install_dir.to_string_lossy());
         set_sz("DisplayIcon", &format!("{},0", launch_exe.display()));
@@ -1585,7 +1585,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_para
 
             unsafe {
                 make_child(
-                    hwnd, hinst, "STATIC", "MERLIN v0.0.6 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
+                    hwnd, hinst, "STATIC", "MERLIN v0.0.7 — Multi-Vendor DirectX 12 & Direct-UMA Setup",
                     SS_NOPREFIX, 0, 18, 12, 724, 26, 0, ui.font_title,
                 );
                 let subtitle = if detect_embedded_payload().is_some() {
@@ -1938,7 +1938,7 @@ fn run_gui(hw: hw_detect::HardwareReport, source_root: PathBuf) -> i32 {
         let x = work_left + ((work_w - win_w) / 2).max(4);
         let y = work_top + ((work_h - win_h) / 2).max(4);
 
-        let title = to_wide("MERLIN v0.0.6 Setup");
+        let title = to_wide("MERLIN v0.0.7 Setup");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -2033,11 +2033,11 @@ fn main() {
                 }
             }
             "--version" | "-v" => {
-                println!("MERLIN-Setup v0.0.6");
+                println!("MERLIN-Setup v0.0.7");
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                println!("MERLIN-Setup.exe v0.0.6 — Native Windows Installer for MERLIN");
+                println!("MERLIN-Setup.exe v0.0.7 — Native Windows Installer for MERLIN");
                 println!("Run with no arguments to launch the GUI wizard.");
                 println!("CLI flags:");
                 println!("  --probe                           Print detected GPU/CPU/VRAM/UMA/RAM info");
