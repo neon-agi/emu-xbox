@@ -48,6 +48,7 @@ pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
 pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
 pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
 pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_SITES_DISCOVER: &str = include_str!("emit/sites/plan/discover.rs");
 pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
@@ -113,6 +114,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_OWN_BITS,
         SCOPED_RAYQUERY,
         SCOPED_SITES_PLAN,
+        SCOPED_SITES_DISCOVER,
         SCOPED_PAIRS,
         SCOPED_INTERSECT,
         SCOPED_PERM,

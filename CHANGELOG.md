@@ -2,6 +2,21 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.0.8 — MERLIN] - 2027-01-03
+
+### Added
+- **Generic Hardware DXR 1.1 `RayQuery` Compiler Lowering (`crates/merlin-shader/src/emit/sites/`, `rayquery.rs`, `lower.rs`, `resource.rs`, `structure.rs`):**
+  - Replaced all 64 ray-tracing shader overrides (59 table-bound BVH walks + 5 `.interface` heap-indexed RTAS walks) with generic structural BVH-walk discovery and DXR 1.1 `RayQuery` lowering across both **Wave32** and **Wave64** console shaders.
+  - Added generic multi-site `Site::group` handling with interference-graph-colored committed-field VGPRs, dynamic ray flags/instance masks, Pattern B candidate bodies, view deduplication, active-lane `v_readlane_b32`, and per-lane `NonUniformResourceIndex` (`mark_body_per_lane`) for candidate-body descriptor loads across AMD, NVIDIA, and Intel GPUs.
+  - Added native compiler support for triangle vertex `positions` pool lookups (`u254`, `u<248+k>`) and `CommittedObjectToWorld3x4` (`dx.op.rayQuery_StateMatrix.f32`), plus `FrontFaceBit` `Val::Bit` selection and `s_cbranch_vcc{z,nz}` `implies_with` condition simplification.
+  - Added generic heap-indexed RTAS lowering (`Site::heap_view`, `HostShader::heap_structures`, backward-compatible `shader_cache.rs` flag, `SHIFT_STRUCTURE` (`0x80`) `t253` guard with guarded `createHandleFromHeap`/`annotateHandle`), `accept_first` commit-and-terminate candidate handling, and SSA/BDD `counted_loop_kills` analysis across `lane_live_in`, `Kept::derive`, `pointer_uses`, and `unknown_bits`.
+- **Cross-Vendor Single-Wave Compute LDS Synchronization & Entry Zero-Init (`crates/merlin-shader/src/emit/lower.rs`):**
+  - Added generic compute-entry LDS zero-init prologue, walk-only LDS pruning, exact cross-lane liveness (`carry_back_anywhere`), and uniform `GroupMemoryBarrierWithGroupSync` (`dx.op.barrier(80, 9)`) insertion for single-wave compute groups (`group <= wave`) via `lds_meetings` + `lds_left_out`, eliminating unsynchronized `addrspace(3)` intra-wave data races on AMD, NVIDIA Independent Thread Scheduling, and Intel SLM.
+
+### Removed
+- **Zero Shipped Shader Overrides (`shaders/replace/` — `99 → 0` `.hlsl` files, `-43.26 MB`):**
+  - Removed all 99 handwritten/decompiled `.hlsl` overrides along with all `.hlsli`, `.views`, and `.interface` sidecars (`180` files total). Every ray-tracing and non-RT shader now translates natively through `merlin-shader` and builds validated DXIL + real GPU pipelines on both Wave64 and Wave32 hosts.
+
 ## [v0.0.7 — MERLIN] - 2027-01-02
 
 ### Added

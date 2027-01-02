@@ -341,17 +341,27 @@ pub fn track(
     if t.lanes.is_none() {
         return Ok(out);
     }
+    let body_blocks = candidate_body_blocks(p);
     for (block, (accesses, mut reads)) in first_lane_at {
         reads.sort_unstable();
         reads.dedup();
-        let proof = t
-            .waterfall(block, &accesses, &reads)
-            .map_err(|what| ShaderError::Unsupported {
-                offset: t.inst((block, accesses[0])).machine.offset,
-                what,
-            })?;
-        out.waterfall.compares.extend(proof.compares);
-        out.waterfall.reads.extend(proof.reads);
+        match t.waterfall(block, &accesses, &reads) {
+            Ok(proof) => {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+            }
+            Err(_) if body_blocks[block] => {
+                // Inside a substituted candidate body, lanes may process distinct candidates
+                // concurrently; lower first-lane reads as per-lane values directly.
+                out.waterfall.reads.extend(reads);
+            }
+            Err(what) => {
+                return Err(ShaderError::Unsupported {
+                    offset: t.inst((block, accesses[0])).machine.offset,
+                    what,
+                });
+            }
+        }
     }
     // Unproven, an offset read stays the first lane's (one uniform entry),
     // which is what the hardware reads outside a waterfall loop.
@@ -364,6 +374,9 @@ pub fn track(
             out.waterfall.loads.extend(loads);
         }
     }
+    if body_blocks.iter().any(|&x| x) {
+        mark_body_per_lane(p, &body_blocks, &mut out);
+    }
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
@@ -373,6 +386,115 @@ pub fn track(
         .filter_map(|d| t.root_indexed_view(d, &out.scalar))
         .collect();
     Ok(out)
+}
+
+/// Blocks strictly inside substituted ray-query candidate bodies (between `Kind::Candidate`
+/// and `Kind::Commit`). Empty when `p` has no substituted sites.
+fn candidate_body_blocks(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let mut in_body = vec![false; n];
+    if p.sites.is_empty() {
+        return in_body;
+    }
+    let mut is_commit = vec![false; n];
+    let mut work = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine) {
+                match s.kind {
+                    crate::emit::sites::Kind::Commit => is_commit[b] = true,
+                    crate::emit::sites::Kind::Candidate => {
+                        for succ in block.exit.successors() {
+                            work.push(succ);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    while let Some(b) = work.pop() {
+        if is_commit[b] || in_body[b] {
+            continue;
+        }
+        in_body[b] = true;
+        work.extend(p.blocks[b].exit.successors());
+    }
+    in_body
+}
+
+/// Marks `v_readfirstlane_b32` results and divergent-input scalar memory loads inside
+/// substituted ray-query candidate bodies as per-lane (`Waterfall::reads` / `Waterfall::loads`),
+/// so lowering emits per-lane values and `NonUniformResourceIndex` heap handles across all
+/// GPU vendors (AMD, NVIDIA, Intel) even when console code assumed one candidate per wave.
+fn mark_body_per_lane(p: &Program, body_blocks: &[bool], out: &mut Resources) {
+    let mut divergent: std::collections::HashSet<Value> = std::collections::HashSet::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine)
+                && s.kind == crate::emit::sites::Kind::Candidate
+            {
+                let site = p.sites.get(s.site as usize);
+                for &(reg, v) in &inst.writes {
+                    let is_front_bit = matches!(reg, Reg::S(_))
+                        && site
+                            .and_then(|st| st.body.as_ref())
+                            .is_some_and(|bd| bd.candidates.iter().any(|&(r, m)| r == reg && m == crate::emit::sites::Meaning::FrontFaceBit));
+                    if matches!(reg, Reg::V(_)) || is_front_bit {
+                        divergent.insert(v);
+                    }
+                }
+            }
+        }
+        if !body_blocks[b] {
+            continue;
+        }
+        for inst in &block.insts {
+            if inst.name() == "v_readfirstlane_b32" {
+                for &(_, v) in &inst.writes {
+                    if !out.waterfall.reads.contains(&v) {
+                        out.waterfall.reads.push(v);
+                    }
+                    divergent.insert(v);
+                }
+            } else if matches!(
+                inst.fields,
+                Fields::Valu(_) | Fields::Flat { .. } | Fields::Buffer { .. } | Fields::Image { .. }
+            ) {
+                for &(_, v) in &inst.writes {
+                    divergent.insert(v);
+                }
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            if !body_blocks[b] {
+                continue;
+            }
+            for ph in &block.phis {
+                if ph.args.iter().any(|a| divergent.contains(a)) {
+                    changed |= divergent.insert(ph.value);
+                }
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                let op_reads = crate::ir::operand_reads(p, inst);
+                let reads_div = inst.reads.iter().any(|&(r, v)| {
+                    !matches!(r, Reg::S(c) if c >= EXEC) && op_reads.contains(&r) && divergent.contains(&v)
+                });
+                if reads_div {
+                    for &(_, v) in &inst.writes {
+                        changed |= divergent.insert(v);
+                    }
+                    if matches!(inst.fields, Fields::Smem { .. }) && !out.waterfall.loads.contains(&(b, i)) {
+                        out.waterfall.loads.push((b, i));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A dword after copy propagation.

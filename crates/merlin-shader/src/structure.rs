@@ -843,6 +843,11 @@ impl Bools {
         self.overflow
     }
 
+    /// Number of nodes currently allocated in the boolean table.
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// The variable of `atom` as a boolean, if any function so far depends on it.
     pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
         let v = *self.ids.get(&atom)?;
@@ -855,14 +860,76 @@ impl Bools {
         if v == TERMINAL {
             return b;
         }
+        if f == Bool::TRUE {
+            return self.restrict(b, v, true, &mut Map::default());
+        }
+        if f == Bool::FALSE {
+            return self.restrict(b, v, false, &mut Map::default());
+        }
         let hi = self.restrict(b, v, true, &mut Map::default());
         let lo = self.restrict(b, v, false, &mut Map::default());
         self.ite(f, hi, lo)
     }
 
+    /// Simultaneously replaces every variable whose id is in `vars` with `Bool::TRUE` across
+    /// `b`, using a caller-owned `memo` cache so repeated calls share work in `O(|nodes|)`.
+    pub(crate) fn set_true_all(&mut self, b: Bool, vars: &[bool], memo: &mut HashMap<Bool, Bool>) -> Bool {
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = if vars.get(v as usize).copied().unwrap_or(false) {
+            self.set_true_all(hi, vars, memo)
+        } else {
+            let l = self.set_true_all(lo, vars, memo);
+            let h = self.set_true_all(hi, vars, memo);
+            self.mk(v, l, h)
+        };
+        memo.insert(b, r);
+        r
+    }
+
+    /// The variable id of `atom`, if any function so far depends on it.
+    pub(crate) fn atom_var_id(&self, atom: Atom) -> Option<u32> {
+        self.ids.get(&atom).copied()
+    }
+
+    /// Whether `b` depends on any atom born at a reverse-postorder index for which `pred`
+    /// holds (allocates zero BDD nodes; exact because the ROBDD is canonical).
+    pub(crate) fn has_var_where(&self, b: Bool, pred: &dyn Fn(usize) -> bool) -> bool {
+        if b == Bool::FALSE || b == Bool::TRUE {
+            return false;
+        }
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        seen.insert(b);
+        while let Some(u) = stack.pop() {
+            let (v, lo, hi) = self.nodes[u.0 as usize];
+            if v == TERMINAL {
+                continue;
+            }
+            if pred(self.born[v as usize]) {
+                return true;
+            }
+            if lo != Bool::FALSE && lo != Bool::TRUE && seen.insert(lo) {
+                stack.push(lo);
+            }
+            if hi != Bool::FALSE && hi != Bool::TRUE && seen.insert(hi) {
+                stack.push(hi);
+            }
+        }
+        false
+    }
+
     /// `b` with every atom born at a reverse-postorder index for which `gone` holds
     /// existentially quantified: what still holds for some value of those atoms.
     pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
+        if !self.has_var_where(b, gone) {
+            return b;
+        }
         fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
             let (v, lo, hi) = s.nodes[b.0 as usize];
             if v == TERMINAL {
@@ -1273,6 +1340,12 @@ struct Lanes<'a> {
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
     when: Vec<Option<Bool>>,
+    /// Per block ending in `s_cbranch_vcc{z,nz}` on a `v_cmp` mask: `(atom, required_exec, is_nz)`.
+    /// When the block's entry condition implies `required_exec`, `when` reduces directly to
+    /// `atom` (or `!atom`), avoiding a spurious compound `!vcc | !exec` branch.
+    when_vcc: Vec<Option<(Bool, Bool, bool)>>,
+    /// For each `v_cmp`/`v_cmpx` mask key, its underlying `(Atom::Lane, exec)` pair.
+    lane_atom: Map<Key, (Bool, Bool)>,
     /// See [`Structured::active`].
     active: HashSet<Value>,
     /// See [`Structured::wide`].
@@ -1366,6 +1439,8 @@ impl<'a> Lanes<'a> {
             phi_join_ids: HashSet::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
+            when_vcc: vec![None; blocks.len()],
+            lane_atom: Map::default(),
             active: HashSet::new(),
             wide: HashSet::new(),
             wide_bits: vec![false; blocks.len()],
@@ -1391,6 +1466,8 @@ impl<'a> Lanes<'a> {
         self.phi_join_ids.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
+        self.when_vcc.fill(None);
+        self.lane_atom.clear();
         self.left.fill(None);
         self.active.clear();
     }
@@ -1444,7 +1521,7 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
+                self.when[b] = Some(self.branch(b, last));
                 self.wave_any[b] = self.wave_kind(last);
             }
             // A branch a stripped form left out: the block only goes on, and the lane's
@@ -1453,7 +1530,7 @@ impl<'a> Lanes<'a> {
                 && let Some(last) = p.blocks[b].insts.last()
                 && last.name() == "s_cbranch_execz"
             {
-                self.left[b] = Some(self.branch(last));
+                self.left[b] = Some(self.branch(b, last));
             }
         }
         execs
@@ -1608,8 +1685,13 @@ impl<'a> Lanes<'a> {
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
                 Exit::Branch { taken, not_taken } => {
-                    let w = self.when[n].unwrap_or(Bool::FALSE);
+                    let mut w = self.when[n].unwrap_or(Bool::FALSE);
                     let cn = cond[n];
+                    if let Some((a, req, is_nz)) = self.when_vcc[n]
+                        && b.implies_with(cn, req, &mut bdd_seen)
+                    {
+                        w = if is_nz { a } else { b.not(a) };
+                    }
                     let when = *when_cache.entry((w, cn)).or_insert_with(|| {
                         let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
                         b.given_with(w, f.as_deref())
@@ -2155,6 +2237,7 @@ impl<'a> Lanes<'a> {
                     let a = l.b.atom(Atom::Lane(k.0), born);
                     let m = l.b.and(exec, a);
                     l.masks.insert(k, m);
+                    l.lane_atom.insert(k, (a, exec));
                     l.active.insert(k.0);
                 };
                 // A select reads a mask nothing else may: a join of compare
@@ -2218,18 +2301,25 @@ impl<'a> Lanes<'a> {
         }
     }
 
-    fn branch(&mut self, inst: &Inst) -> Bool {
+    fn branch(&mut self, b: usize, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
             "s_cbranch_execz" => self.b.not(exec),
             "s_cbranch_execnz" => exec,
             n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let is_nz = n.ends_with("nz");
                 let vcc = match self.key(|r| inst.read(r), VCC) {
-                    Some(k) => self.mask(k).0,
+                    Some(k) => {
+                        if let Some(&(a, cmp_exec)) = self.lane_atom.get(&k) {
+                            let req = self.b.and(cmp_exec, exec);
+                            self.when_vcc[b] = Some((a, req, is_nz));
+                        }
+                        self.mask(k).0
+                    }
                     None => Bool::FALSE,
                 };
                 let any = self.b.and(vcc, exec);
-                if n.ends_with("nz") {
+                if is_nz {
                     any
                 } else {
                     self.b.not(any)

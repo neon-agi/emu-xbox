@@ -500,6 +500,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// True when the shader traces ray-tracing acceleration structures from `ResourceDescriptorHeap`
+    /// (the host must ensure heap RTAS slots are built and kept alive at bind time).
+    pub heap_structures: bool,
     /// Table descriptors (root parameter, dword in the table), in order,
     /// whose buffer the shader moves sixteen bits a channel through as
     /// unsigned integers, through an unsigned handle: every access through
@@ -660,6 +663,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        heap_structures: false,
         half_views: Vec::new(),
         half_accesses: 0,
         constant_reads: Vec::new(),
@@ -1534,6 +1538,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        heap_structures: l.heap_structures,
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,

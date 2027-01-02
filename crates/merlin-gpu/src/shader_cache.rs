@@ -456,6 +456,9 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    if s.heap_structures {
+        out.push(1);
+    }
     out
 }
 
@@ -546,7 +549,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         rooted.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(HostShader {
+    let heap_structures = match r.0 {
+        [] => false,
+        [1] => true,
+        _ => return None,
+    };
+    Some(HostShader {
         stage,
         dxil,
         user_data,
@@ -556,6 +564,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        heap_structures,
         half_views,
         half_accesses,
         lds_meetings,
@@ -634,6 +643,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            heap_structures: false,
             half_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0, 0],

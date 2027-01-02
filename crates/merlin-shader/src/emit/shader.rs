@@ -353,6 +353,8 @@ pub(crate) struct Shader {
     /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
     /// threads through memory across group barriers).
     pub coherent_views: bool,
+    /// True when the shader traces any ray-tracing structure loaded from `ResourceDescriptorHeap`.
+    pub heap_structures: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -445,6 +447,7 @@ impl Shader {
             flags: 0,
             ordered_views: false,
             coherent_views: false,
+            heap_structures: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,

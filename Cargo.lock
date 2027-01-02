@@ -262,7 +262,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "merlin"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "merlin-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -294,11 +294,11 @@ dependencies = [
 
 [[package]]
 name = "merlin-formats"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "merlin-game"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "memchr",
  "merlin-core",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "merlin-gpu"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "merlin-hle"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "blake3",
  "merlin-core",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "merlin-loader"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "merlin-pe"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "object",
  "thiserror",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "merlin-pipeline"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "merlin-shader"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "blake3",
  "merlin-tracy",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "merlin-tracy"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

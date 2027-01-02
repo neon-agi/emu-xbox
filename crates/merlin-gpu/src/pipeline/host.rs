@@ -735,7 +735,8 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| merlin_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(merlin_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: t.heap_structures
+                    || crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 plain,
                 plan: Plan::of(translated),

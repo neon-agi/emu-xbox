@@ -86,6 +86,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// True when the shader traces any ray-tracing structure loaded from `ResourceDescriptorHeap`.
+    pub heap_structures: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -902,6 +904,9 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// Host view-heap slot `(slot_v, nonuniform)` computed at each heap-indexed RTAS
+    /// `s_load_dwordx4` (`site.heap_view`), keyed by console load offset.
+    pub(super) rtas_heap_slots: HashMap<usize, (V, bool)>,
     /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
@@ -5327,6 +5332,18 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            // When BVH walks were substituted with host ray queries and no LDS read,
+            // atomic, swizzle, permute, or GDS op remains in the kept program (at most
+            // dead pre-walk stack-sentinel `ds_write*` stores), drop the console's
+            // walk-only LDS allocation so every vendor gets better occupancy, Wave32
+            // hosts avoid unneeded two-wave LDS sync, and drivers do not see write-only
+            // `@lds` alongside inline ray queries.
+            let needs_lds = insts().any(|i| {
+                matches!(i.fields, Fields::Ds { gds, .. } if gds || !i.name().starts_with("ds_write"))
+            });
+            if !p.sites.is_empty() && !needs_lds {
+                s.lds_dwords = 0;
+            }
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -5485,6 +5502,48 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
+            }
+            // Single-wave compute groups (`group <= wave`) rely on RDNA lockstep + `s_waitcnt`
+            // for intra-wave LDS visibility without `s_barrier`. In DXIL, unsynchronized
+            // `groupshared` writes/atomics followed by reads across lanes are a data race on
+            // all PC drivers (LLVM/AMD reordering, NVIDIA Independent Thread Scheduling, Intel
+            // SLM). Reuse `lds_meetings` + `lds_left_out` so cross-lane LDS writes and reads
+            // get minimal uniform `GroupMemoryBarrierWithGroupSync` barriers.
+            if group <= wave
+                && s.lds_dwords > 0
+                && !split_lds
+                && !own_barriers
+                && insts().any(|i| matches!(lds_use(i), LdsUse::Write))
+                && insts().any(|i| matches!(lds_use(i), LdsUse::Read))
+                && let Some(all) = fixed.whole_blocks(x.st).map(<[bool]>::to_vec)
+            {
+                let tests = own_loop_tests(x.st).unwrap_or_default();
+                let once: Vec<bool> = all
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
+                    .collect();
+                let within = |blocks: &[bool]| {
+                    p.blocks.iter().enumerate().all(|(b, blk)| {
+                        blk.insts.iter().all(|inst| {
+                            !matches!(lds_use(inst), LdsUse::Read | LdsUse::Write)
+                                || blocks.get(b).copied().unwrap_or(false)
+                        })
+                    })
+                };
+                if within(&once) {
+                    lds_meet = Some((once, vec![Meetings::default(); p.blocks.len()]));
+                } else if let Some(meet) = lds_meetings(p, x.st, &once, None) {
+                    lds_meet = Some((once, meet));
+                } else if within(&all) {
+                    lds_meet = Some((all, vec![Meetings::default(); p.blocks.len()]));
+                } else if let Some(meet) = lds_meetings(p, x.st, &all, None) {
+                    lds_meet = Some((all, meet));
+                }
+                if let Some((blocks, meet)) = &lds_meet {
+                    split_lds = true;
+                    lds_left = lds_left_out(p, x.st, blocks, Some(meet));
+                }
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
@@ -5736,6 +5795,7 @@ impl<'a> Lower<'a> {
             round16: &fixed.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            rtas_heap_slots: HashMap::new(),
             user_zero: None,
             user_zero_loading: false,
         }
@@ -6467,6 +6527,26 @@ impl<'a> Lower<'a> {
                 self.block[order[0]] = Some(self.cur);
             }
         }
+        // When a compute program had inlined BVH walks substituted with host ray queries
+        // and kept code still reads LDS, slots previously written only by the removed walk
+        // stack (e.g. out-of-bounds neighbor reads into the walk ring) would otherwise hold
+        // uninitialized groupshared memory. Zero-initialize the program's LDS once at entry
+        // so every vendor (AMD, NVIDIA, Intel) sees deterministic zeros.
+        if !p.sites.is_empty()
+            && let StageIo::Cs(cs) = self.x.native.io
+        {
+            let dwords = (cs.lds_bytes() / 4).min(self.s.lds_dwords);
+            let reads_lds = p.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| matches!(i.fields, Fields::Ds { .. }) && i.name().starts_with("ds_read"))
+            });
+            if dwords > 0 && reads_lds {
+                let group = cs.threads.iter().product::<u32>().max(1);
+                self.zero_lds_prologue(dwords, group);
+                self.block[order[0]] = Some(self.cur);
+            }
+        }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
@@ -6594,6 +6674,7 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let heap_structures = self.s.heap_structures;
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
@@ -6610,6 +6691,7 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             user_rows,
             wave_size,
+            heap_structures,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -10418,6 +10500,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if self.s.lds_dwords == 0 {
+            if !self.x.p.sites.is_empty() && !gds && name.starts_with("ds_write") {
+                return Ok(());
+            }
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
@@ -10996,6 +11081,34 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Zero-initializes `lds[0..dwords]` cooperatively across the threadgroup and synchronizes
+    /// before entering the program body.
+    fn zero_lds_prologue(&mut self, dwords: u32, group: u32) {
+        let entry = self.cur;
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let flat = self.s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let hdr = self.s.m.new_block();
+        let body = self.s.m.new_block();
+        let exit = self.s.m.new_block();
+        self.s.m.terminate(entry, Term::Br(hdr));
+        let idx = self.s.m.phi(hdr, i32t);
+        let limit = self.s.m.i32(dwords);
+        let cond = self.s.m.cmp(hdr, pred::IULT, idx, limit);
+        self.s.m.terminate(hdr, Term::CondBr(cond, body, exit));
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(body, lds, idx);
+        let zero = self.s.m.i32(0);
+        self.s.m.store(body, ptr, zero);
+        let stride = self.s.m.i32(group);
+        let next = self.s.m.bin(body, Bin::Add, idx, stride);
+        self.s.m.terminate(body, Term::Br(hdr));
+        self.s.m.set_phi(idx, vec![(flat, entry), (next, body)]);
+        let mode = self.s.m.i32(MEETING_MODE);
+        self.s.op(exit, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.cur = exit;
     }
 
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
@@ -11883,6 +11996,28 @@ impl<'a> Lower<'a> {
             Some("x16") => 16,
             _ => return Err("a scalar memory read as data"),
         };
+        // A substituted ray-query site's heap-indexed structure view (`s_load_dwordx4` from
+        // `ResourceHeap`): compute its host view-heap slot here while its address operands are
+        // live so `site_ray` can validate `SHIFT_STRUCTURE` and create the `RTAccelerationStructure`
+        // handle. Its low dwords get placeholder zeros for dead console address arithmetic that
+        // `plan::memory_check` proved cannot reach any live load or output.
+        let load_off = inst.machine.offset;
+        if count == 4 && self.x.p.sites.iter().any(|s| s.heap_view && s.view == load_off) {
+            let slot = self.heap_index(site, 0, false)?;
+            let nonuniform = self.x.res.waterfall.loads.contains(&site);
+            self.rtas_heap_slots.insert(load_off, (slot, nonuniform));
+            let zero = self.s.m.i32(0);
+            for k in 0..count {
+                let reg = Reg::S(code + k as u8);
+                if k < 2 {
+                    self.write(inst, reg, zero, None);
+                } else if let Some(v) = inst.write(reg) {
+                    self.vals.insert(v, Val::Missing(OTHER));
+                    self.stale.insert(v);
+                }
+            }
+            return Ok(());
+        }
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
@@ -14792,9 +14927,16 @@ impl<'a> Lower<'a> {
                 if answer.is_none() {
                     self.free_on = false;
                 }
+                let bit = mask.and_then(|m| match self.vals.get(&m) {
+                    Some(&Val::Bit(b)) => Some(b),
+                    _ => None,
+                });
                 let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     _ if answer.is_some() => answer.expect("checked"),
                     Some(m) => self.boolean(m, c)?,
+                    // A per-lane boolean (e.g. a ray query's candidate front-face bit)
+                    // placed directly in a scalar register by a synthetic op.
+                    None if let Some(b) = bit => b,
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are

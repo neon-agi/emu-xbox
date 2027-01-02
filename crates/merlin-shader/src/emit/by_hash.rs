@@ -501,6 +501,11 @@ fn scoped_sites_plan_digest() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
 }
 
+fn scoped_sites_discover_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_SITES_DISCOVER)
+}
+
 fn scoped_pairs_digest() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     scoped_digest(&DIGEST, crate::SCOPED_PAIRS)
@@ -598,6 +603,7 @@ fn rules_digest(
         host_wave32,
         scoped_rayquery_digest(),
         scoped_sites_plan_digest(),
+        scoped_sites_discover_digest(),
         scoped_alike_digest(),
         scoped_own_bits_digest(),
         scoped_pairs_digest(),
@@ -617,6 +623,7 @@ fn rules_digest_with_scoped(
     host_wave32: bool,
     scoped_rayquery: &[u8; 32],
     scoped_sites_plan: &[u8; 32],
+    scoped_sites_discover: &[u8; 32],
     scoped_alike: &[u8; 32],
     scoped_own_bits: &[u8; 32],
     scoped_pairs: &[u8; 32],
@@ -718,16 +725,25 @@ fn rules_digest_with_scoped(
         push_tag!(6);
         any = true;
     }
-    // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
+    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
+        crate::gfx10::scan_features(&p.patched_code())
+    });
+    // (tag 7 for legacy table metadata; tag 11 for scoped `emit/rayquery.rs`,
+    // `emit/sites/plan.rs`, and `emit/sites/plan/discover.rs` whenever the
+    // program is listed or carries any BVH instruction)
     let has_site = super::sites::feed(h, &mut f);
     if has_site {
         #[cfg(test)]
         if let Some(log) = tags.as_deref_mut() {
             log.push(7);
         }
+        any = true;
+    }
+    if has_site || features.bvh {
         push_tag!(11);
         f.bytes(scoped_rayquery);
         f.bytes(scoped_sites_plan);
+        f.bytes(scoped_sites_discover);
         any = true;
     }
     if l.alike {
@@ -748,9 +764,6 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_pairs);
         any = true;
     }
-    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
-        crate::gfx10::scan_features(&p.patched_code())
-    });
     if features.bvh {
         push_tag!(15);
         f.bytes(scoped_intersect);
@@ -761,7 +774,7 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_perm);
         any = true;
     }
-    if features.backward_branch || has_site {
+    if features.backward_branch || has_site || features.bvh {
         push_tag!(17);
         f.bytes(scoped_counted);
         any = true;
@@ -864,7 +877,7 @@ mod tests {
         let scoped = crate::scoped_sources();
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
-        assert_eq!(scoped.len(), 8);
+        assert_eq!(scoped.len(), 9);
         assert_eq!(aux.len(), 7);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
@@ -1008,11 +1021,12 @@ mod tests {
         assert!(!tags.contains(&14), "wave64 host must not emit tag 14: {tags:?}");
 
         // Tag 15: BVH opcode (`image_bvh64_intersect_ray`: MIMG op 0xE7 => bit 7 in bit 0).
+        // BVH programs also run structural site discovery & ray-query lowering (tags 11, 17).
         let mut p_bvh = cs_program(false, [64, 1, 1]);
         p_bvh.code = to_bytes(&[0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000]);
         tags.clear();
         let _ = rules_digest(UNLISTED, Some(&p_bvh), Rules::default(), false, Some(&mut tags));
-        assert!(tags.contains(&15) && !tags.contains(&16) && !tags.contains(&17), "{tags:?}");
+        assert!(tags.contains(&11) && tags.contains(&15) && !tags.contains(&16) && tags.contains(&17), "{tags:?}");
 
         // Tag 16: v_perm_b32 / v_movrel*.
         let mut p_perm = cs_program(false, [64, 1, 1]);
@@ -1057,25 +1071,26 @@ mod tests {
         let mut p_loop = cs_program(false, [64, 1, 1]);
         p_loop.code = to_bytes(&[0x0600_0200, 0xBF82_FFFE, 0xBF81_0000]);
 
-        let base: [[u8; 32]; 8] = std::array::from_fn(|i| [0x10 + i as u8; 32]);
-        let eval = |d: &[[u8; 32]; 8]| -> Vec<[u8; 32]> {
+        let base: [[u8; 32]; 9] = std::array::from_fn(|i| [0x10 + i as u8; 32]);
+        let eval = |d: &[[u8; 32]; 9]| -> Vec<[u8; 32]> {
             vec![
-                rules_digest_with_scoped(h_site, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(h_alike, Some(&p_own_off), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_own_on), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(h_pairs, Some(&p_pairs), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_bvh), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_perm), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_loop), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(h_site, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(h_alike, Some(&p_own_off), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_own_on), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(h_pairs, Some(&p_pairs), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_bvh), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_perm), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_loop), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
             ]
         };
 
         let ref_out = eval(&base);
         // Expected changed indices when each scoped module digest flips:
-        // 0:rayquery -> [0], 1:sites/plan -> [0], 2:alike -> [1], 3:own_bits -> [2],
-        // 4:pairs -> [3], 5:intersect -> [4], 6:perm -> [5], 7:counted -> [0, 6]
-        let expected: [&[usize]; 8] = [&[0], &[0], &[1], &[2], &[3], &[4], &[5], &[0, 6]];
+        // 0:rayquery -> [0, 4], 1:sites/plan -> [0, 4], 2:sites/discover -> [0, 4],
+        // 3:alike -> [1], 4:own_bits -> [2], 5:pairs -> [3], 6:intersect -> [4],
+        // 7:perm -> [5], 8:counted -> [0, 4, 6]
+        let expected: [&[usize]; 9] = [&[0, 4], &[0, 4], &[0, 4], &[1], &[2], &[3], &[4], &[5], &[0, 4, 6]];
         for (slot, want_changed) in expected.iter().enumerate() {
             let mut mutated = base;
             mutated[slot][0] ^= 1;
@@ -1110,7 +1125,7 @@ mod tests {
         };
         let compute = |h, p: &crate::native::NativeProgram, hw32, rq: &[u8; 32], al: &[u8; 32], ob: &[u8; 32]| {
             let k = [0x44u8; 32];
-            rules_digest_with_scoped(h, Some(p), Rules::default(), hw32, rq, &k, al, ob, &k, &k, &k, &k, None)
+            rules_digest_with_scoped(h, Some(p), Rules::default(), hw32, rq, &k, &k, al, ob, &k, &k, &k, &k, None)
         };
         let baseline = [
             compute(h_site, &p_w32, true, &d_rq0, &d_al0, &d_ob0),

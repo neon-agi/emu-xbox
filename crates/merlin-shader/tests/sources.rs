@@ -56,6 +56,7 @@ const SCOPED: &[&str] = &[
     "emit/own_bits.rs",
     "emit/rayquery.rs",
     "emit/sites/plan.rs",
+    "emit/sites/plan/discover.rs",
 ];
 const AUX: &[&str] = &[
     "emit/bitcode/opt/guards/tests.rs",
@@ -274,6 +275,10 @@ fn core_reaches_scoped_only_at_known_sites() {
     assert_eq!(
         extract_exports("emit/sites/plan.rs"),
         vec!["fn substituted", "fn note"]
+    );
+    assert_eq!(
+        extract_exports("emit/sites/plan/discover.rs"),
+        vec!["fn discover"]
     );
     assert_eq!(
         extract_exports("emit/bitcode/pairs.rs"),

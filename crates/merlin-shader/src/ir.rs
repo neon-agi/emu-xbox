@@ -57,6 +57,9 @@ pub struct Program {
     /// Byte offsets of standalone `s_waitcnt_vscnt null, 0` instructions
     /// not immediately adjacent to an `s_barrier`.
     pub store_waits: Vec<usize>,
+    /// Substituted host ray-query sites owned by this program (indexed by
+    /// `crate::emit::sites::Synthetic::site`).
+    pub(crate) sites: Vec<crate::emit::sites::Site>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -976,6 +979,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
         blocks,
         inputs,
         store_waits: Vec::new(),
+        sites: Vec::new(),
     }
 }
 
@@ -985,17 +989,19 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
 /// recomputed.
 pub(crate) fn rebuilt(
     p: &Program,
-    edit: impl FnOnce(&mut Vec<Block>) -> Result<(), &'static str>,
+    sites: Vec<crate::emit::sites::Site>,
+    edit: impl FnOnce(&mut Vec<Block>, &[crate::emit::sites::Site]) -> Result<(), &'static str>,
 ) -> Result<Program, ShaderError> {
     let mut blocks = p.blocks.clone();
     for block in &mut blocks {
         block.phis.clear();
     }
-    edit(&mut blocks).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+    edit(&mut blocks, &sites).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
     link(&mut blocks);
     split_irreducible(&mut blocks)?;
     Ok(Program {
         store_waits: p.store_waits.clone(),
+        sites,
         ..rename(blocks, p.wave64, p.vgprs)
     })
 }
@@ -1058,6 +1064,7 @@ pub(crate) fn thread_edges(
     split_irreducible(&mut blocks)?;
     Ok(Program {
         store_waits: p.store_waits.clone(),
+        sites: p.sites.clone(),
         ..rename(blocks, p.wave64, p.vgprs)
     })
 }
@@ -1109,6 +1116,7 @@ fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
         split_irreducible(&mut blocks).ok()?;
         let stripped = Program {
             store_waits: p.store_waits.clone(),
+            sites: p.sites.clone(),
             ..rename(blocks, p.wave64, p.vgprs)
         };
         if !gone_on() {
@@ -2280,7 +2288,7 @@ type Effects = (Vec<Reg>, Vec<Reg>);
 pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     let lanes = 1 + u8::from(p.wave64);
     if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine) {
-        return s.operand_reads(lanes);
+        return s.operand_reads(&p.sites, lanes);
     }
     effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
         .ok()
